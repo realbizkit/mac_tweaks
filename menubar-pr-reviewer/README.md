@@ -2,7 +2,7 @@
 
 Watches GitHub repos for pull requests (PRs) to review, from the macOS menu bar (built with [rumps](https://github.com/jaredks/rumps)). New PRs show up with **Review** and **Ignore** buttons. **Review** has Cursor CLI review the PR in the background, and you see its comments before anything is posted. The PRs you reviewed stay in view until they're merged or closed.
 
-Jump to: [Features](#features) · [Setup](#setup) · [Run](#run) · [The menu](#the-menu) · [How a review works](#how-a-review-works) · [The review window](#the-review-window) · [Explaining and re-checking](#explaining-and-re-checking-comments) · [Automation](#automation) · [Settings](#settings) · [What it costs](#what-it-costs) · [Past reviews](#past-reviews) · [Safety](#safety) · [Command line](#command-line) · [Files and folders](#files-and-folders) · [Tests](#tests)
+Jump to: [Features](#features) · [Install](#install) · [Setup](#setup) · [Run](#run) · [The menu](#the-menu) · [How a review works](#how-a-review-works) · [The review window](#the-review-window) · [Explaining and re-checking](#explaining-and-re-checking-comments) · [Automation](#automation) · [Settings](#settings) · [What it costs](#what-it-costs) · [Past reviews](#past-reviews) · [Safety](#safety) · [Command line](#command-line) · [Files and folders](#files-and-folders) · [Tests](#tests) · [Building and releasing](#building-and-releasing)
 
 | Nothing to do | PRs to review |
 |---|---|
@@ -64,27 +64,49 @@ Jump to: [Features](#features) · [Setup](#setup) · [Run](#run) · [The menu](#
 - **Safe reviews**: Cursor only reads and reports, in a sandbox with no web access; only the app posts to GitHub. [Safety](#safety)
 - **Command line**: manage repos, author lists, admins and the budget from a terminal. [Command line](#command-line)
 
-## Setup
+### Installing and updating
 
-Needs macOS 14 or later (for the second line in menu items).
+- **Installer**: a disk image on the releases page; drag the app to Applications and it runs without Python or a terminal. [Install](#install)
+- **Versions and release notes**: every release has a version, shown in the menu, and notes listing what changed. [Install](#install)
+- **Build and install your own changes**: one script builds the app from the source and replaces the installed one. [Building and releasing](#building-and-releasing)
 
-1. Create the Python environment:
+## Install
+
+Needs macOS 14 or later (for the second line in menu items), on Apple silicon.
+
+1. Download the newest `PR-Reviewer-<version>-arm64.dmg` from the [releases](https://github.com/realbizkit/mac_tweaks/releases?q=pr-reviewer) (the repo has other tools' releases too; these are the ones tagged `pr-reviewer-v…`).
+2. Open it and drag **PR Reviewer** to **Applications**.
+3. The app isn't signed by an Apple developer, so macOS blocks its first start. Allow it once, either in **System Settings** > **Privacy & Security** (**Open Anyway**, shown after you tried to open it), or with this in a terminal:
 
    ```sh
-   python3 -m venv .venv
-   .venv/bin/pip install -r requirements.txt
+   xattr -dr com.apple.quarantine "/Applications/PR Reviewer.app"
    ```
 
-2. Install Cursor CLI:
+4. Start **PR Reviewer** from Applications or Spotlight. Its glasses appear in the menu bar, and **Quit** in its menu stops it.
+5. Do the [setup](#setup) below, for Cursor CLI and GitHub.
+
+To update, quit the app, then drag the new version over the old one. The settings, reviews and costs are kept in `~/Library/Application Support/menubar-pr-reviewer/` (see [Files and folders](#files-and-folders)), so they carry over. The version is in the menu, above **Quit**. Versions are numbered `major.minor.patch`; each release is tagged `pr-reviewer-v<version>`, with notes of what changed.
+
+## Setup
+
+The app uses Cursor CLI and the GitHub CLI, which you sign in to once.
+
+1. Install Cursor CLI:
 
    ```sh
    curl https://cursor.com/install -fsS | bash
    ```
 
-3. Sign in to Cursor:
+2. Sign in to Cursor:
 
    ```sh
    cursor-agent login
+   ```
+
+3. Install the GitHub CLI, unless you have it:
+
+   ```sh
+   brew install gh
    ```
 
 4. Sign in to GitHub. The app takes its GitHub token from the GitHub CLI (`gh auth token`) and never stores it:
@@ -94,9 +116,24 @@ Needs macOS 14 or later (for the second line in menu items).
    ```
 
 5. Optional, for [Jira tickets](#jira-tickets): set up the Atlassian MCP server (Cursor's connector to Atlassian) in `~/.cursor/mcp.json` and sign in to it.
-6. Optional, for [costs](#what-it-costs): keep a team admin's API key with `pr_reviewer.py admin-key`.
+6. Optional, for [costs](#what-it-costs): keep a team admin's API key with `pr_reviewer.py admin-key` (with the installed app, see [Command line](#command-line)).
+
+The installed app finds these tools in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, also when macOS starts it from Finder or at login.
+
+### From source
+
+To run the code itself, e.g. to change it, create the Python environment:
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
 
 ## Run
+
+The installed app: start it from Applications.
+
+From source:
 
 ```sh
 .venv/bin/python pr_reviewer.py
@@ -108,7 +145,7 @@ To keep it running after the terminal is closed, start it with `nohup` as descri
 nohup .venv/bin/python pr_reviewer.py >/dev/null 2>&1 & disown
 ```
 
-Stop it with **Quit** in its menu.
+Stop it with **Quit** in its menu. Only one copy runs at a time, so quit the installed app before running one from source, or the other way round.
 
 ## The menu
 
@@ -706,6 +743,12 @@ Cursor only reads and reports; the app posts the comments, after you've seen the
 
 Edits the config, also while the app is running. Each command below is an example: change the repo, logins or numbers before you run it.
 
+The commands below run the source with `.venv/bin/python pr_reviewer.py`. The installed app takes the same commands, through its program:
+
+```sh
+"/Applications/PR Reviewer.app/Contents/MacOS/PR Reviewer" help
+```
+
 Track a repo, by its URL or as `owner/repo`:
 
 ```sh
@@ -794,4 +837,35 @@ The logic is covered by tests: which group a PR is in and when it moves, automat
 ```sh
 .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python -m pytest tests
+```
+
+They need Python 3.12.7 or later: before it, `argparse` can't read `admins owner/repo --remove alice bob`, and the command-line test fails.
+
+## Building and releasing
+
+The installer is built with [py2app](https://py2app.readthedocs.io/) by [`packaging/build.sh`](packaging/build.sh): `PR Reviewer.app` (ad-hoc signed, with its own Python, so the Mac needs none) and the disk image with it, in `dist/`. `version.py` holds the version.
+
+**Try your changes as an installed app.** This builds from the working tree, with uncommitted changes, and installs from the disk image it makes, replacing the installed copy. It quits the installed app first (not one run from source) and starts the new one at the end. Run it from this folder (it works from anywhere, with its path):
+
+```sh
+packaging/install-local.sh
+```
+
+- The first run sets up a build environment, `.venv-build`, with the newest `python3.x` found (`PYTHON` picks another); it's made again when the requirements change.
+- The build calls itself `1.0.0+local.<commit>`, with `.dirty` when the folder has uncommitted changes, e.g. `1.0.0+local.a1c1a88.dirty`, as the menu's version line shows.
+- `--no-launch` doesn't start the app, `--build-only` stops after the disk image, and `--dest <folder>` installs there instead of in `/Applications`.
+- A disk image built here has no quarantine flag, so macOS doesn't ask to allow it.
+
+**Make a release.**
+
+1. Raise `__version__` in `version.py` (`major.minor.patch`), commit and push to `main`.
+2. In GitHub, **Actions** > **Release PR Reviewer** > **Run workflow**. It runs the tests, builds, checks the app and the disk image, and keeps the disk image as an artifact. Unless **Dry run** is ticked (it is by default), it also tags the commit `pr-reviewer-v<version>` and publishes a release with the disk image, its checksum and notes.
+3. The notes list the commits that touched this folder since the previous release (a commit's `menubar-pr-reviewer:` prefix is left out), with what you type in **notes** on top. Start with a dry run: its summary shows the notes, and the artifact is the disk image to try.
+
+The workflow refuses to make a release when the tag exists, so a version is published once. Don't amend or force-push a commit that was released: its tag points at it.
+
+From a terminal, the same, e.g. a dry run:
+
+```sh
+gh workflow run release-pr-reviewer.yml -f dry_run=true
 ```

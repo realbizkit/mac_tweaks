@@ -28,6 +28,7 @@ import history
 import past_reviews
 import settings_view
 import stats_view
+import version
 from AppKit import (
     NSApp,
     NSApplication,
@@ -2007,7 +2008,7 @@ def summarize(pr, me):
 
 
 def parse_time(s):
-    return datetime.fromisoformat(s).timestamp()
+    return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()  # before Python 3.11 it doesn't take the Z
 
 
 def http_error_text(e):
@@ -3008,6 +3009,7 @@ class PRReviewerApp(rumps.App):
 
         self.status_item = rumps.MenuItem("")
         items.append(self.status_item)
+        items.append(rumps.MenuItem(f"PR Reviewer {version.full_version()}"))  # no callback: greyed out
         items.append(rumps.MenuItem("Quit", callback=rumps.quit_application))
         self.menu.update(items)
         self.menu._menu.update()  # grey out the headers again when this runs with the menu open
@@ -4888,13 +4890,39 @@ class PRReviewerApp(rumps.App):
 
 # --- CLI ---------------------------------------------------------------------
 
+TOOL_PATHS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin")  # where Cursor CLI, gh and git are usually found
+
+
+def extend_path(env=None):
+    """Add TOOL_PATHS to PATH where they're missing. Started from Finder or at login, the app gets only
+    /usr/bin:/bin:/usr/sbin:/sbin, and the tools it runs (and those run by Cursor CLI) wouldn't be found."""
+    env = os.environ if env is None else env
+    have = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    add = [q for q in (os.path.expanduser(p) for p in TOOL_PATHS) if q not in have and os.path.isdir(q)]
+    env["PATH"] = os.pathsep.join(have + add)
+
+
+def self_check():
+    """Checks that this build is whole: every module is importable (done by now: they're imported at the top) and the
+    prompts and agents the reviews need are there. Touches no config. Exits non-zero with what's missing."""
+    expected = [cursor_review.PROMPT_PATH, cursor_review.RECHECK_PROMPT_PATH, explainer.PROMPT_PATH]
+    expected += [os.path.join(cursor_review.AGENTS_DIR, name + ".md") for name in cursor_review.SUBAGENTS]
+    missing = [p for p in expected if not os.path.isfile(p)]
+    if missing:
+        sys.exit("Missing from this build:\n" + "\n".join(missing))
+    print(f"PR Reviewer {version.full_version()}: OK")
+
+
 def cli(argv):
+    if argv == ["--self-check"]:  # hidden: the build's own check, see self_check()
+        return self_check()
     parser = argparse.ArgumentParser(
         prog="pr_reviewer",
         description="Lists the PRs of GitHub repos for you to review, in the macOS menu bar. Run without a command "
         "to start the app; the commands edit its config, and a running app picks up changes within a second.",
         epilog=f"Config: {CONFIG_PATH}",
     )
+    parser.add_argument("--version", action="version", version=f"PR Reviewer {version.full_version()}")
     commands = parser.add_subparsers(dest="command", required=True)
     add = commands.add_parser(
         "add", help="track a repo",
@@ -5128,6 +5156,7 @@ def cli(argv):
 
 
 if __name__ == "__main__":
+    extend_path()
     if len(sys.argv) > 1:
         cli(sys.argv[1:])
     else:

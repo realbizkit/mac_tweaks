@@ -5,7 +5,7 @@ Personal macOS customizations.
 - [menubar-timer](menubar-timer/) — countdown timer in the menu bar
 - [menubar-pr-watchlist](menubar-pr-watchlist/) — status LEDs for a watchlist of GitHub pull requests
 - [menubar-pr-idle](menubar-pr-idle/) — flags the open pull requests of GitHub repos that nobody has touched for a while
-- [menubar-pr-reviewer](menubar-pr-reviewer/) — new pull requests to review, with Cursor reviews you check before they are posted, and Cursor explaining their comments in plain words; keeps an eye on the ones you reviewed
+- [menubar-pr-reviewer](menubar-pr-reviewer/) — new pull requests to review, with Cursor reviews you check before they are posted, and Cursor explaining their comments in plain words; keeps an eye on the ones you reviewed; installs from a [disk image on the releases page](https://github.com/realbizkit/mac_tweaks/releases?q=pr-reviewer)
 - [menubar-claude-tap](menubar-claude-tap/) — shows what Claude Code sends to the Anthropic API and what it gets back, call by call
 
 ## Commands
@@ -17,3 +17,5 @@ To install them, link them into `~/.local/bin` (it must be on your `PATH`). Run 
 ```sh
 ln -sf "$PWD"/bin/* ~/.local/bin/
 ```
+
+`pr-reviewer` runs the source in its `.venv`. The installed app (see [its README](menubar-pr-reviewer/README.md#install)) is separate: both can't run at once.

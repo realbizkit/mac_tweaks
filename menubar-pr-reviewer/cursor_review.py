@@ -19,7 +19,9 @@ import urllib.request
 
 import usage
 
-TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
+# In the app bundle the modules live in a zip, so the files next to them are in Resources, which py2app puts in
+# $RESOURCEPATH.
+TOOL_DIR = os.environ.get("RESOURCEPATH") or os.path.dirname(os.path.abspath(__file__))
 CURSOR_DIR = os.path.join(TOOL_DIR, "cursor")  # .cursor/agents/*.md (copied into each run's folder) and the prompts
 AGENTS_DIR = os.path.join(CURSOR_DIR, ".cursor", "agents")
 PROMPT_PATH = os.path.join(CURSOR_DIR, "review-prompt.md")

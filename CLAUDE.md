@@ -10,12 +10,23 @@ Personal macOS menu bar tools, one folder per tool, each built with [rumps](http
 - Screenshots are Retina 2x PNGs, shown in READMEs at half their pixel width.
 - A code block in a README holds only what to paste and run, so GitHub's copy button copies a working command: no comments or alternatives inside it. Explain in the text around it, and give an alternative its own block.
 - `bin/<command>` starts a tool through `scripts/launch.sh`; the root `README.md` lists the commands. Add one for each new tool.
+- `.github/workflows/` holds the workflows (on demand only); see Releases.
 - Each tool's `## Run` gives the detached start as one line, `nohup .venv/bin/python <script>.py >/dev/null 2>&1 & disown`, and links to menubar-pr-watchlist's README for the explanation.
 
 ## Git
 
 - One commit per tool (e.g. `Add menubar-pr-watchlist`), with short messages.
-- While polishing a tool, amend its commit and `git push --force-with-lease` instead of adding commits.
+- While polishing a tool, amend its commit and `git push --force-with-lease` instead of adding commits. Never amend or force-push a commit that has a release tag (`pr-reviewer-v…`): the tag points at it. Once a tool has a release, add commits.
+
+## Releases (menubar-pr-reviewer)
+
+- Installer: `menubar-pr-reviewer/packaging/` (py2app `setup.py`, `build.sh`, `install-local.sh`, `release_notes.py`, the icon). It builds `PR Reviewer.app` and a disk image into `dist/` (git-ignored).
+- `menubar-pr-reviewer/version.py` is the one place for the version (`major.minor.patch`). Tags are `pr-reviewer-v<version>`.
+- To release: raise `__version__`, commit, push to `main`, then run the `Release PR Reviewer` workflow (`.github/workflows/release-pr-reviewer.yml`, on demand only). Run it with `dry_run` first (`gh workflow run release-pr-reviewer.yml -f dry_run=true`): its summary shows the release notes and the artifact is the disk image. Only a run with `dry_run=false` tags and publishes. Never publish without the user asking for it.
+- Release notes are the commits touching `menubar-pr-reviewer/` since the previous tag, with their `menubar-pr-reviewer: ` prefix removed: write commit subjects that read well as a changelog line.
+- To test a change as the installed app, run `menubar-pr-reviewer/packaging/install-local.sh`: it builds from the working tree and replaces `/Applications/PR Reviewer.app`, quitting the installed copy first. It never touches a dev instance, and a dev instance and the installed app can't run together (single-instance lock). Without the user's go-ahead, use `--dest <scratch folder> --no-launch`: starting the app reads the user's real config.
+- The app is unsigned (ad hoc): a downloaded disk image needs the one-time Gatekeeper approval described in the tool's README. A build from `install-local.sh` has no quarantine flag.
+- A bundled app has a bare `PATH` and its modules in a zip: it extends `PATH` at start (`extend_path`), and finds `cursor/` through `$RESOURCEPATH` (`cursor_review.TOOL_DIR`). Any new data file the app reads must be added to `resources` in `packaging/setup.py` and read through `TOOL_DIR`, and `self_check()` should check for it (`PR Reviewer --self-check` runs in CI on the built app).
 
 ## Testing a menu bar app
 
