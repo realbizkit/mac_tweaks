@@ -1,4 +1,5 @@
 """Shared fixtures: the app on a scratch config folder, with no menu, no network and no background threads."""
+import itertools
 import json
 import os
 import sys
@@ -84,19 +85,25 @@ def no_dialogs(monkeypatch):
 @pytest.fixture(autouse=True)
 def fake_pids(monkeypatch):
     """The pids in the tests' state are made up: after a restart they count as the runs the app started."""
-    monkeypatch.setattr(m.copilot_review, "started_as", lambda pid, marker: bool(pid))
+    monkeypatch.setattr(m.cursor_review, "started_as", lambda pid, marker: bool(pid))
 
 
 @pytest.fixture(autouse=True)
-def no_sessions(tmp_path, monkeypatch):
-    """Copilot's session events, for the AI credits, come from a scratch folder, never the real one."""
-    monkeypatch.setattr(m.copilot_review, "SESSION_STATE", str(tmp_path / "session-state"))
+def no_usage(tmp_path, monkeypatch):
+    """What the runs cost is kept in a scratch ledger, never the real one, and the admin API and the keychain are
+    out of reach: a test that needs them stubs them."""
+    monkeypatch.setattr(m.usage, "PATH", str(tmp_path / "usage.json"))
+    monkeypatch.setattr(m.cursor_review, "RUN_CONFIG_ROOT", str(tmp_path / "run-config"))
+    monkeypatch.delenv("CURSOR_ADMIN_API_KEY", raising=False)
+    monkeypatch.setattr(m.usage, "admin_key", lambda: None)
+    chats = itertools.count(1)
+    monkeypatch.setattr(m.cursor_review, "new_session", lambda: f"chat-{next(chats)}")  # Cursor CLI isn't run
 
 
 @pytest.fixture(autouse=True)
 def no_mcp_config(tmp_path, monkeypatch):
-    """Copilot's MCP servers come from a scratch file, none by default, never the real one."""
-    monkeypatch.setattr(m.copilot_review, "MCP_CONFIG", str(tmp_path / "mcp-config.json"))
+    """Cursor's MCP servers come from a scratch file, none by default, never the real one."""
+    monkeypatch.setattr(m.cursor_review, "MCP_CONFIG", str(tmp_path / "mcp.json"))
 
 
 @pytest.fixture
@@ -121,6 +128,12 @@ def app(tmp_path, monkeypatch, notes):
     return instance
 
 
+def settle(chat, dollars, model="composer-2.5", tokens=0):
+    """The usage events of a run's chat are in: it cost this much."""
+    m.usage._update(chat, lambda e: e.update(end=NOW, tokens=tokens, cents=dollars * 100,
+                                             models={model: dollars * 100}, events=1, settled=True))
+
+
 def load(app, *prs):
     """A successful poll that found these PRs."""
     app._apply({"acme/web": {"prs": list(prs)}}, None)
@@ -133,13 +146,16 @@ def groups(app):
             (("to review", to_review), ("reviewed", reviewed), ("ignored", ignored), ("approved", approved))}
 
 
-def write_explanation(workdir, cid, text, model="claude-opus-5.5", events=None):
-    """An explanation's Copilot run ends, its last message this text, as Copilot logs it. events: the log's
-    events instead."""
+def write_explanation(workdir, cid, text, model="Claude Opus 5", events=None):
+    """An explanation's Cursor run ends, its last message this text, as Cursor logs it (stream-json). events: the
+    log's events instead."""
     files = explainer.explain_dir(workdir, cid)
     os.makedirs(files, exist_ok=True)
     if events is None:
-        events = [{"type": "assistant.message", "data": {"content": "I'll read the code.", "toolRequests": [{}]}},
-                  {"type": "assistant.message", "data": {"content": text, "model": model, "toolRequests": []}}]
-    with open(os.path.join(files, "copilot.log"), "w") as f:
+        events = [{"type": "system", "subtype": "init", "model": model},
+                  {"type": "assistant", "message": {"role": "assistant", "content": [
+                      {"type": "text", "text": "I'll read the code."}]}},
+                  {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}},
+                  {"type": "result", "subtype": "success", "is_error": False, "result": text}]
+    with open(os.path.join(files, "cursor.log"), "w") as f:
         f.writelines(json.dumps(e) + "\n" for e in events)

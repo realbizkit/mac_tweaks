@@ -10,11 +10,11 @@ The current directory is the review folder. Everything you need is in it:
 - `context/previous-comments.md`: the reviewer's own earlier comments on the PR, each with an id (`C1`), whether its thread is resolved, and the replies to it. `prr-followup` checks whether the author addressed them.
 <!-- /prr-followup -->
 
-Only a few shell commands are allowed: read-only git commands (not `git grep`), `cd`, `ls`, `cat`, `head`, `tail`, `wc`, `grep` and `diff`. Search with your grep and glob tools. If a command is refused, don't stop: use your file tools (view, grep, glob) or one of the allowed commands instead.
+Only a few shell commands are allowed: read-only git commands (not `git grep`), `cd`, `ls`, `cat`, `head`, `tail`, `wc`, `grep` and `diff`. Search with your Grep and Glob tools. If a command is refused, don't stop: use your file tools (Read, Grep, Glob) or one of the allowed commands instead.
 
 Steps:
 
-1. Run these subagents in parallel with the task tool. Give each one exactly this task, word for word, with nothing added, left out or reworded: "Review the pull request {{key}} as your instructions describe. The current directory is the review folder, and the base ref is `{{base}}`." Their instructions already say what to check, how, and what to reply. The questions below are for you, to know whose finding is whose.
+1. Run these subagents in parallel with the Task tool. Give each one exactly this task, word for word, with nothing added, left out or reworded: "Review the pull request {{key}} as your instructions describe. The current directory is the review folder, and the base ref is `{{base}}`." Their instructions already say what to check, how, and what to reply. The questions below are for you, to know whose finding is whose.
    - `prr-acceptance`: does the change satisfy the acceptance criteria?
    - `prr-docs`: does the change follow the repo's markdown docs and its own review guidelines, and does it update the docs where it should?
    - `prr-code`: is the change technically correct, secure and backwards compatible?
@@ -22,7 +22,7 @@ Steps:
    - `prr-simplicity`: does it add complexity that could be removed without changing behaviour?
    - `prr-conventions`: does the change follow the conventions the repo already uses in that area (naming, patterns, structure, e.g. how the other endpoints handle errors)?
    - `prr-followup`: did the author address the reviewer's earlier comments?
-2. Check that each subagent that checks the files covered the whole PR. List the changed files (`cd checkout && git diff --name-only {{base}}...HEAD`) and compare them with its `checked` list. When it left changed files out, skipped one for a reason that doesn't fit its check, or says in its `notes` that it didn't open the checkout or the changed files, run it once more with the task tool: the same task, then "Last time you didn't check these files: <their paths>. Check them now, the same way, and reply as before." Take the findings of both its replies. Run each subagent at most twice.
+2. Check that each subagent that checks the files covered the whole PR. List the changed files (`cd checkout && git diff --name-only {{base}}...HEAD`) and compare them with its `checked` list. When it left changed files out, skipped one for a reason that doesn't fit its check, or says in its `notes` that it didn't open the checkout or the changed files, run it once more with the Task tool: the same task, then "Last time you didn't check these files: <their paths>. Check them now, the same way, and reply as before." Take the findings of both its replies. Run each subagent at most twice.
 <!-- prr-followup -->
    `prr-followup` checks the earlier comments, not the files: check instead that it gave a verdict for every comment in `context/previous-comments.md`. When it left some out, run it once more: the same task, then "Last time you gave no verdict for these earlier comments: <their ids>. Check them now, the same way, and reply as before." Take the verdicts and findings of both its replies.
 <!-- /prr-followup -->
@@ -40,7 +40,7 @@ Steps:
    - Drop findings that rest on an estimate of a measurable limit (lines, characters, sizes) rather than a measured value over it, and findings that only ask the author to run a check the repo's CI already runs.
    - Apply the facts rule, the confidence rule and the admins rule below to every finding, whatever level the subagent gave it. Findings from `prr-conventions` stay `QUESTION`s: those conventions are inferred from examples, so they're never certain. When Verification corrects one to another level, its version goes in, as for any finding it signs off.
 <!-- prr-verify -->
-   - `prr-verify`: once the findings are merged, run this subagent with the task tool, and no other subagent after it. Give it exactly this task, word for word: "Verify these findings on the pull request {{key}} as your instructions describe. The current directory is the review folder, and the base ref is `{{base}}`.", followed by every finding left, as JSON, each with an `id` and its `severity`, `title`, `path`, `line`, `body` and `source`. Only what it signs off goes in the result:
+   - `prr-verify`: once the findings are merged, run this subagent with the Task tool, and no other subagent after it. Give it exactly this task, word for word: "Verify these findings on the pull request {{key}} as your instructions describe. The current directory is the review folder, and the base ref is `{{base}}`.", followed by every finding left, as JSON, each with an `id` and its `severity`, `title`, `path`, `line`, `body` and `source`. Only what it signs off goes in the result:
      - `confirmed`: keep the finding as it is.
      - `corrected` or `question`: use its `severity`, `title` and `body` instead, and keep `path`, `line`, `source` and `sources`.
      - `rejected`, or no verdict for it: leave it out of `comments`, and list it under `rejected` instead.

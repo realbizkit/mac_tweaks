@@ -143,7 +143,7 @@ def test_an_empty_text_isnt_saved(make):
     assert window.comments[0]["body"] == "New text." and window.comments[0]["edited"] and len(window.saves) == 1
 
 
-def test_an_edit_isnt_saved_while_copilot_rechecks_the_comment(make):
+def test_an_edit_isnt_saved_while_cursor_rechecks_the_comment(make):
     """Its verdict is about the text it was given: it would replace or drop the edit."""
     window = make(1)
     window._edit(0)
@@ -174,9 +174,16 @@ def test_my_untick_outlasts_a_correct_verdict(make):
 
 def test_the_total_counts_the_explanations_and_rechecks(make):
     window = make()
-    assert " · 1.0 AI credits in total" in window._subtitle()
+    assert " · $1.00 in total" in window._subtitle()
     window.spent.update(explain=[3, 1.5], recheck=[2, 4.25])
     window.explanation_changed()  # one ended
-    assert " · 6.8 AI credits in total" in window.sub.stringValue()
+    assert " · $6.75 in total" in window.sub.stringValue()
     table = window._rows().subviews()[-1].textStorage().string()
-    assert "Review\t1.0\nExplanations (3)\t1.5\nRe-checks (2)\t4.2\nTotal\t6.8" in table
+    assert "Review\t$1.00\nExplanations (3)\t$1.50\nRe-checks (2)\t$4.25\nTotal\t$6.75" in table
+
+
+def test_the_window_says_when_a_cost_isnt_in_yet(make):
+    window = make()
+    window.aic = {"total": 0.0, "models": [], "pending": True}
+    table = window._rows().subviews()[-1].textStorage().string()
+    assert "Total\t$0.00" in table and "isn't in yet" in table

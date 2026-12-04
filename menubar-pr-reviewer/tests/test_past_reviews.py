@@ -4,11 +4,11 @@ import os
 
 import pytest
 
-import copilot_review
+import cursor_review
 import explainer
 import past_reviews
 import pr_reviewer as m
-from conftest import NOW, key, load, make_pr, write_explanation
+from conftest import NOW, key, load, make_pr, settle, write_explanation
 
 COMMENTS = [
     {"id": 0, "severity": "MUST-FIX", "title": "A price of 0 is lost", "path": "src/total.ts", "line": 2,
@@ -40,14 +40,17 @@ def finished(app):
     os.makedirs(os.path.join(workdir, "context"))
     with open(os.path.join(workdir, "context", "diff.patch"), "w") as f:
         f.write(DIFF)
-    copilot_review.save_result(workdir, {"summary": "Looks fine.", "summary_edited": False,
+    cursor_review.save_result(workdir, {"summary": "Looks fine.", "summary_edited": False,
                                          "comments": [dict(c) for c in COMMENTS], "rejected": []})
     write_explanation(workdir, "0", "**Concern:** It's overstated.\n\n0 counts as missing.\n\n**Verdict:** partly correct")
     app.state["reviews"][key(1)] = {
         "status": "done", "session": "s1", "head": "abc", "started": NOW, "comments": 2, "title": "PR 1",
         "author": "ann", "credits": {"total": 12.5, "agents": [["Main", 12.5]]},
-        "explains": {"0": explained(COMMENTS[0])}, "spent": {"explain": [2, 1.1], "recheck": [1, 3.0]},
+        "explains": {"0": explained(COMMENTS[0])}, "spent": {"explain": ["e0", "e1"], "recheck": ["r0"]},
     }
+    settle("e0", 0.6)
+    settle("e1", 0.5)
+    settle("r0", 3.0)
     return workdir
 
 
@@ -64,7 +67,8 @@ def test_a_pushed_review_keeps_its_comments_explanations_and_code(app, finished)
     assert review["result"]["summary"] == "Looks fine."
     assert review["pushed"] == [0] and review["summary_pushed"] and not review["approved"]
     assert review["credits"]["total"] == 12.5
-    assert review["spent"] == {"explain": [2, 1.1], "recheck": [1, 3.0]}  # every run, for the window's total
+    assert review["spent"] == {"explain": [2, pytest.approx(1.1)], "recheck": [1, 3.0],
+                               "pending": 0}  # every run, for the window's total
     info = review["explanations"]["0"]
     assert info["text"] == "0 counts as missing." and info["verdict"] == "partly"
     assert info["concern"] == "It's overstated." and "claude-opus-5.5" in info["meta"]
@@ -109,9 +113,9 @@ def test_a_review_whose_pr_got_merged_is_kept(app, finished):
 
 
 def test_edits_are_kept_and_an_explanation_of_the_old_text_says_so(app, finished):
-    result = copilot_review.read_result(finished)
+    result = cursor_review.read_result(finished)
     result["comments"][0].update(body="Use `??` everywhere.", edited=True)
-    copilot_review.save_result(finished, result)
+    cursor_review.save_result(finished, result)
     app._pushed(key(1), 1, 0, pushed=[0])
     [review] = kept()
     assert review["result"]["comments"][0]["body"] == "Use `??` everywhere."
@@ -119,7 +123,7 @@ def test_edits_are_kept_and_an_explanation_of_the_old_text_says_so(app, finished
 
 
 def test_explanations_and_rechecks_still_running_arent_kept_as_running(app, finished, monkeypatch):
-    monkeypatch.setattr(copilot_review, "stop", lambda pid: None)
+    monkeypatch.setattr(cursor_review, "stop", lambda pid: None)
     monkeypatch.setattr(explainer, "release_checkout", lambda workdir, remove=True: None)
     job = app.state["reviews"][key(1)]
     job["explains"]["1"] = dict(explained(COMMENTS[1]), status="running", pid=1)
@@ -132,8 +136,8 @@ def test_explanations_and_rechecks_still_running_arent_kept_as_running(app, fini
 
 @pytest.mark.parametrize("status", ["running", "failed", "preparing"])
 def test_only_a_finished_review_is_kept(app, finished, monkeypatch, status):
-    monkeypatch.setattr(copilot_review, "stop", lambda pid: None)
-    monkeypatch.setattr(copilot_review, "credits_so_far", lambda session: 0.0)
+    monkeypatch.setattr(cursor_review, "stop", lambda pid: None)
+    monkeypatch.setattr(cursor_review, "credits_so_far", lambda session: 0.0)
     app.state["reviews"][key(1)].update(status=status, pid=1)
     app._drop_review(key(1))
     assert kept() == []

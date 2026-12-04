@@ -7,7 +7,7 @@ The current directory is the review folder:
 - `context/pr.md`: title, author, description, linked issues and their acceptance criteria.
 - `context/existing-comments.md`: every comment already on the PR.
 
-Only a few shell commands are allowed: read-only git commands (not `git grep`), `cd`, `ls`, `cat`, `head`, `tail`, `wc`, `grep` and `diff`. Search with your grep and glob tools. If a command is refused, don't stop: use your file tools (view, grep, glob) or one of the allowed commands instead.
+Only a few shell commands are allowed: read-only git commands (not `git grep`), `cd`, `ls`, `cat`, `head`, `tail`, `wc`, `grep` and `diff`. Search with your Grep and Glob tools. If a command is refused, don't stop: use your file tools (Read, Grep, Glob) or one of the allowed commands instead.
 
 The comment, as a finding:
 
@@ -23,7 +23,7 @@ The second reviewer's explanation of it, with their concerns and, if they wrote 
 
 Steps:
 
-1. Run the `prr-verify` subagent with the task tool, and no other subagent. Tell it about the review folder layout above. Give it the finding, with its `"id": 0`, and the second reviewer's explanation, with their suggested comment if there is one, and ask it to check each concern, and each claim of the suggested comment, against the code: which hold and which don't, with the evidence, as part of its verdict's reason.
+1. Run the `prr-verify` subagent with the Task tool, and no other subagent. Tell it about the review folder layout above. Give it the finding, with its `"id": 0`, and the second reviewer's explanation, with their suggested comment if there is one, and ask it to check each concern, and each claim of the suggested comment, against the code: which hold and which don't, with the evidence, as part of its verdict's reason.
 2. Write its verdict for the finding to `{{output}}`, as JSON and nothing else:
 
 ```json

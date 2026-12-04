@@ -79,7 +79,7 @@ def load_all(folder, key=None):
 
 
 def code_rows(code):
-    """copilot_review.code_excerpts()'s {(path, line): rows} in a form JSON can hold."""
+    """cursor_review.code_excerpts()'s {(path, line): rows} in a form JSON can hold."""
     return [[path, line, rows] for (path, line), rows in code.items()]
 
 

@@ -1,4 +1,4 @@
-"""The Review statistics window: stat tiles, credits per day, per agent and per model, and the reviewed PRs, for
+"""The Review statistics window: stat tiles, cost per day, per kind of run and per model, and the reviewed PRs, for
 every model or one. Clicking a tile picks the period the agent and model charts cover.
 
 Drawn with AppKit. Colors follow the dataviz reference palette: one series hue (blue, with its own dark-mode
@@ -99,7 +99,7 @@ def _bar(x, y, w, h, radius, top=True):
 
 
 class TileView(NSView):
-    """A stat tile: a label, a number of AI credits, a detail line, and an optional budget bar. Clicking it picks
+    """A stat tile: a label, a cost in dollars, a detail line, and an optional budget bar. Clicking it picks
     its period; the picked one has an outline."""
 
     @objc.python_method
@@ -138,9 +138,8 @@ class TileView(NSView):
             outline.stroke()
         secondary = NSColor.secondaryLabelColor()
         _text(self.title, 11, secondary).drawAtPoint_(NSMakePoint(12, 10))
-        value = _text(f"{self.credits:.1f}", 22, None, NSFontWeightSemibold, digits=True)
+        value = _text(f"${self.credits:,.2f}", 22, None, NSFontWeightSemibold, digits=True)
         value.drawAtPoint_(NSMakePoint(12, 26))
-        _text(" AIC", 12, secondary).drawAtPoint_(NSMakePoint(12 + value.size().width, 36))
         _text(self.detail, 11, secondary).drawAtPoint_(NSMakePoint(12, 58))
         if self.budget:
             fraction, label, status = self.budget
@@ -158,14 +157,14 @@ class TileView(NSView):
 
 
 class DailyChartView(NSView):
-    """AI credits per day: one bar per day, three gridlines, a date every week, a tooltip on every day. The days
+    """Cost per day: one bar per day, three gridlines, a date every week, a tooltip on every day. The days
     before the picked period are dimmed."""
 
     LEFT, RIGHT, TOP, BOTTOM = 44, 6, 8, 22
 
     @objc.python_method
     def setup(self, days, since=None):
-        """days: [(date, AI credits, reviews)], oldest first. since: the first day of the picked period, or None."""
+        """days: [(date, dollars, reviews)], oldest first. since: the first day of the picked period, or None."""
         self.days, self.since = days, since
         self.removeAllToolTips()
         plot_w = self.bounds().size.width - self.LEFT - self.RIGHT
@@ -179,7 +178,7 @@ class DailyChartView(NSView):
         slot = (self.bounds().size.width - self.LEFT - self.RIGHT) / len(self.days)
         i = min(max(int((point[0] - self.LEFT) // slot), 0), len(self.days) - 1)
         day, credits, reviews = self.days[i]
-        return f'{day.strftime("%a %-d %b")}: {credits:.1f} AIC, {reviews} review{"s" if reviews != 1 else ""}'
+        return f'{day.strftime("%a %-d %b")}: ${credits:,.2f}, {reviews} review{"s" if reviews != 1 else ""}'
 
     def isFlipped(self):
         return True
@@ -213,13 +212,13 @@ class DailyChartView(NSView):
 
 
 class BarsView(NSView):
-    """Horizontal bars: AI credits per agent or model, each labelled with its name and value."""
+    """Horizontal bars: dollars per kind of run or model, each labelled with its name and value."""
 
     ROW, LABEL_W, VALUE_W = 26, 160, 70
 
     @objc.python_method
     def setup(self, agents):
-        """agents: [(label, AI credits)]"""
+        """agents: [(label, dollars)]"""
         self.agents = agents
 
     def isFlipped(self):
@@ -236,7 +235,7 @@ class BarsView(NSView):
             w = max(2, bar_max * credits / top)
             SERIES.set()
             _bar(self.LABEL_W, y + 8, w, self.ROW - 16, 4, top=False)
-            value = _text(f"{credits:.1f} AIC", 11, NSColor.secondaryLabelColor(), digits=True)
+            value = _text(f"${credits:,.2f}", 11, NSColor.secondaryLabelColor(), digits=True)
             value.drawAtPoint_(NSMakePoint(self.LABEL_W + w + 8, y + (self.ROW - value.size().height) / 2))
 
 
@@ -316,7 +315,7 @@ class StatsWindow:
         self.data = None
 
     def update(self, events, budget=None, month_spent=None, now=None):
-        """budget: AI credits a month, or None. month_spent: this month's credits, running reviews included."""
+        """budget: dollars a month, or None. month_spent: this month's cost, running reviews included."""
         self.data = (events, budget, month_spent, now)
         models = [model for model, _ in history.by_model(events, 0)]
         if self.model not in models:
@@ -365,7 +364,7 @@ class StatsWindow:
         if month_spent is None:
             month_spent = spending[2][1]
         running = month_spent - spending[2][1]  # what running reviews have spent so far: they started recently
-        heading("AI credits spent on reviews" + (f" with {self.model}" if self.model else ""), 15)
+        heading("Spent on reviews" + (f" with {self.model}" if self.model else ""), 15)
         gap = 12
         tile_w = (inner - 3 * gap) / 4
         for i, (label, credits, reviews) in enumerate(spending):
@@ -377,7 +376,7 @@ class StatsWindow:
                 if budget and not self.model:  # the budget is for every model
                     fraction = month_spent / budget
                     status = CRITICAL if fraction >= 1 else WARNING if fraction >= 0.8 else None
-                    word = "⚠︎ Over budget" if fraction >= 1 else f"{fraction:.0%} of {budget:g}"
+                    word = "⚠︎ Over budget" if fraction >= 1 else f"{fraction:.0%} of ${budget:g}"
                     meter = (fraction, ("⚠︎ " if status is WARNING else "") + word, status)
             tile.setup(label, credits, detail, meter, selected=label == self.period,
                        on_click=lambda label=label: self._pick_period(label))
@@ -386,14 +385,14 @@ class StatsWindow:
 
         since = dict(history.periods(now))[self.period]
 
-        # credits per day
+        # cost per day
         heading("Per day, the last 30 days")
         chart = DailyChartView.alloc().initWithFrame_(NSMakeRect(MARGIN, y, inner, 170))
         chart.setup(history.daily(events, 30, now), datetime.fromtimestamp(since).date() if since else None)
         add(chart, 170)
 
-        # credits per agent
-        heading(f"{self.period}, by agent")
+        # cost per kind of run
+        heading(f"{self.period}, by kind of run")
         agents = history.by_agent(events, since)
         if agents:
             bars = BarsView.alloc().initWithFrame_(NSMakeRect(0, 0, inner, 10))
@@ -403,7 +402,7 @@ class StatsWindow:
             add(NSTextField.labelWithString_(
                 "No reviews yet." if self.period == "All time" else f"No reviews {self.period.lower()}."), 18)
 
-        # credits per model
+        # cost per model
         models = history.by_model(events, since)
         if models and not self.model:
             heading(f"{self.period}, by model")
@@ -452,7 +451,7 @@ class StatsWindow:
             n = len(pr["rounds"])
             add(("\n" if i else "") + f'#{pr["key"].split("#")[1]} {pr["title"]}\n', 13, None, NSFontWeightSemibold)
             details = [pr["key"].split("#")[0], pr["author"], f'{n} round{"s" if n != 1 else ""}',
-                       f'{pr["credits"]:.1f} AIC']
+                       f'${pr["credits"]:,.2f}']
             if pr["tokens"]:
                 details.append(f'{history.tokens_text(pr["tokens"])} tokens')
             add(" · ".join(d for d in details if d) + "\n", 11, secondary)

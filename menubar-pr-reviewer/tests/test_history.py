@@ -2,6 +2,7 @@
 from datetime import datetime
 
 import history
+import usage
 
 # a Friday; the week started on Monday 5 October, the month on the 1st
 NOW = datetime(2026, 10, 9, 12, 0).timestamp()
@@ -44,9 +45,9 @@ def test_daily():
     assert {d.day: (credits, n) for d, credits, n in days if n} == {28: (100, 1), 2: (20, 1), 5: (15, 1), 9: (4.2, 1)}
 
 
-def test_by_agent_puts_the_rest_in_not_broken_down():
+def test_by_agent_is_by_kind_of_run():
     agents = dict(history.by_agent(EVENTS, history.periods(NOW)[2][1]))
-    assert agents == {"Technical correctness": 15, "Orchestrator": 5, "Not broken down": 19.2}
+    assert agents == {"Reviews": 39.2}
 
 
 def test_by_pr_and_round_text():
@@ -55,9 +56,9 @@ def test_by_pr_and_round_text():
     two = prs[1]
     assert (two["title"], len(two["rounds"]), two["credits"], two["tokens"]) == ("Two", 2, 35, 9e5)
     assert history.round_text(two["rounds"][0]).endswith(
-        "20.0 AIC · 500k tokens · 3 comments (1 must-fix) · pushed 3 and the summary")
+        "$20.00 · 500k tokens · 3 comments (1 must-fix) · pushed 3 and the summary")
     assert history.round_text(two["rounds"][1]).endswith("0 comments · approved")
-    assert history.round_text(prs[0]["rounds"][0]).endswith("4.2 AIC · stopped")
+    assert history.round_text(prs[0]["rounds"][0]).endswith("$4.20 · stopped")
 
 
 def test_by_pr_since_keeps_the_rounds_in_the_period():
@@ -113,7 +114,7 @@ def test_filtering_by_model_keeps_the_reviews_that_used_it_and_what_followed_the
     assert [(e["key"], e["event"]) for e in opus] == [
         ("acme/web#1", "review"), ("acme/web#1", "approve"), ("acme/web#2", "review"), ("acme/api#3", "review")]
     prs = history.by_pr(opus)
-    assert history.round_text(prs[-1]["rounds"][0]).endswith("claude-opus-5.5 · 30.0 AIC · 0 comments · approved")
+    assert history.round_text(prs[-1]["rounds"][0]).endswith("claude-opus-5.5 · $30.00 · 0 comments · approved")
     sonnet = history.with_model(MODEL_EVENTS, "claude-sonnet-5.5")
     assert [e["event"] for e in sonnet] == ["review", "push"]  # not the approval of the Opus round
     assert history.spending(sonnet, NOW)[3] == ("All time", 20, 1)
@@ -121,29 +122,41 @@ def test_filtering_by_model_keeps_the_reviews_that_used_it_and_what_followed_the
 
 def test_round_text_names_every_model():
     mixed = history.by_pr(MODEL_EVENTS)[2]["rounds"][0]
-    assert " · claude-opus-5.5, claude-haiku-5.5 · 12.0 AIC" in history.round_text(mixed)
+    assert " · claude-opus-5.5, claude-haiku-5.5 · $12.00" in history.round_text(mixed)
 
 
-def test_round_text_has_the_effort_and_context():
-    r = dict(review("acme/web#1", (10, 5), 30, models=[["claude-opus-5.5", 30]], effort="high",
-                    context="long_context"), actions=[])
-    assert " · claude-opus-5.5 (high, long context) · 30.0 AIC" in history.round_text(r)
-    r.update(context="default")
-    assert " · claude-opus-5.5 (high, standard context) · " in history.round_text(r)
+def test_a_cost_that_isnt_in_yet_says_so():
+    r = dict(review("acme/web#1", (10, 5), 0, models=[], pending=True, tokens=3e5), actions=[])
+    assert " · cost pending · 300k tokens · " in history.round_text(r)
+    assert " · $0.00 · " in history.round_text(dict(r, pending=False))
 
 
-def test_the_app_logs_credits_per_model(app, monkeypatch):
+def test_load_puts_what_the_usage_events_say_in_place_of_what_was_logged(tmp_path):
+    path = str(tmp_path / "history.jsonl")
+    history.append(path, {"event": "review", "key": "a/b#1", "credits": 0, "status": "done", "session": "c1"})
+    history.append(path, {"event": "explain", "key": "a/b#1", "credits": 0, "status": "done", "session": "c2"})
+    history.append(path, {"event": "review", "key": "a/b#2", "credits": 7, "status": "done"})  # no session: as logged
+    assert [e.get("pending") for e in history.load(path)] == [None, None, None]  # no ledger yet
+    usage.save({"sessions": {
+        "c1": {"start": 1, "end": 2, "tokens": 900, "cents": 250.0, "models": {"composer-2.5": 200.0, "gpt-5": 50.0},
+               "events": 4, "settled": True},
+        "c2": {"start": 1, "end": 2, "tokens": 40, "cents": None, "models": {}, "events": 0, "settled": False}}},
+        str(tmp_path / "usage.json"))
+    first, second, third = history.load(path)
+    assert (first["credits"], first["tokens"], first["models"]) == (
+        2.5, 900, [["composer-2.5", 2.0], ["gpt-5", 0.5]])
+    assert (second["credits"], second["tokens"], second["pending"]) == (0, 40, True)  # not in yet
+    assert third["credits"] == 7
+
+
+def test_the_app_logs_the_run_with_its_session(app, monkeypatch):
     logged = []
     monkeypatch.setattr(history, "append", lambda path, event: logged.append(event))
-    job = {"status": "done", "started": 1, "model": "auto", "effort": "low", "context": "default",
-           "credits": {"total": 12.0, "agents": [], "tokens": 0, "models": [("claude-opus-5.5", 8.0001), ("x", 4)]}}
+    job = {"status": "done", "started": 1, "model": "auto", "chat": "chat-9",
+           "credits": {"total": 12.0, "agents": [], "tokens": 0, "models": [("claude-opus-5", 8.0001), ("x", 4)]}}
     app._log_review("acme/web#1", job)
-    job["credits"]["models"] = ["claude-sonnet-5.5"]  # finished by an older version
-    app._log_review("acme/web#1", job)
-    assert (logged[0]["effort"], logged[0]["context"]) == ("low", "default")
-    assert [(e["models"], e["model"]) for e in logged] == [
-        ([["claude-opus-5.5", 8.0], ["x", 4]], "auto"), (["claude-sonnet-5.5"], "auto")]
-    assert history.review_models(dict(logged[1], credits=12.0)) == [("claude-sonnet-5.5", 12.0)]
+    assert logged[0]["session"] == "chat-9" and logged[0]["model"] == "auto"
+    assert logged[0]["models"] == [["claude-opus-5", 8.0], ["x", 4]]
 
 
 def test_explanations_and_rechecks_count_in_the_spending_but_arent_reviews():
@@ -157,9 +170,9 @@ def test_explanations_and_rechecks_count_in_the_spending_but_arent_reviews():
          "agents": [["Verification", 2]], "models": [["claude-sonnet-5.5", 2]], "model": "claude-sonnet-5.5"},
     ]
     assert history.spending(events, NOW)[0] == ("Today", 13.25, 1)
-    assert dict(history.by_agent(events, 0))["Explanations"] == 1.25
+    assert dict(history.by_agent(events, 0)) == {"Reviews": 10, "Re-checks": 2, "Explanations": 1.25}
     assert dict(history.by_model(events, 0)) == {"claude-sonnet-5.5": 12, "gpt-6.2-sol": 1.25}
     assert [e["event"] for e in history.with_model(events, "gpt-6.2-sol")] == ["explain", "explain"]
     pr, = history.by_pr(events)
     assert pr["credits"] == 13.25
-    assert history.round_text(pr["rounds"][0]).endswith("2 explanations (1.2 AIC), 1 re-check (2.0 AIC)")
+    assert history.round_text(pr["rounds"][0]).endswith("2 explanations ($1.25), 1 re-check ($2.00)")

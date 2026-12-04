@@ -1,28 +1,34 @@
-"""Copilot reviews of a PR: gather its context, run Copilot CLI headless, read the result and the AI credits, push.
+"""Cursor reviews of a PR: gather its context, run Cursor CLI headless, read the result and what it cost, push.
 
 Nothing here touches AppKit; the app calls these from worker threads.
+
+"credits", here and in the app, are what a run cost in US dollars, as usage.py reads it from Cursor's Admin API.
 """
 import difflib
 import json
 import os
 import re
-import select
 import shutil
 import signal
 import subprocess
-import tempfile
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 
+import usage
+
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
-COPILOT_DIR = os.path.join(TOOL_DIR, "copilot")  # .github/agents/*.agent.md (loaded with --add-dir) and the prompt
-PROMPT_PATH = os.path.join(COPILOT_DIR, "review-prompt.md")
-SESSION_STATE = os.path.expanduser("~/.copilot/session-state")
-COPILOT_SETTINGS = os.path.expanduser("~/.copilot/settings.json")
-MCP_CONFIG = os.path.expanduser("~/.copilot/mcp-config.json")
-NANO_AIU = 1e9  # per AI credit
+CURSOR_DIR = os.path.join(TOOL_DIR, "cursor")  # .cursor/agents/*.md (copied into each run's folder) and the prompts
+AGENTS_DIR = os.path.join(CURSOR_DIR, ".cursor", "agents")
+PROMPT_PATH = os.path.join(CURSOR_DIR, "review-prompt.md")
+CLI_CONFIG = os.path.expanduser("~/.cursor/cli-config.json")
+MCP_CONFIG = os.path.expanduser("~/.cursor/mcp.json")
+AUTH_FILE = os.path.expanduser("~/.cursor/auth.json")
+RUN_CONFIG_ROOT = os.path.expanduser("~/Library/Application Support/menubar-pr-reviewer/run-config")
+LOG = "cursor.log"  # a run's stream-json output, in its folder
+TRANSCRIPT = "session.md"  # the same, as text, for the explainer
 RETRY_DELAYS = (1, 3)  # seconds before each retry of a GitHub request a flaky connection dropped
 CLONE_LOCKS = {}  # clone path -> Lock: reviews of one repo would race on its refs (cannot lock ref 'origin/master')
 
@@ -57,28 +63,29 @@ FOLLOWUP_VERDICTS = ["addressed", "partly", "not-addressed", "pushed-back", "gon
 NOT_FIXED = ("partly", "not-addressed")
 VERDICTS = ["confirmed", "corrected", "question"]  # the verifier's, on the comments it signed off
 CORRECTED_BY_CLAUDE = "corrected_by_claude"  # in a verification from when I could put Claude's version in place of a comment
-# Copilot only reads and reports: the app posts the comments, after you've seen them. The PR's description and
-# comments are written by others, so it gets an allowlist rather than --allow-all-tools: read-only shell commands,
-# and writing its result file. Reading files inside the checkout and the --add-dir folders needs no permission.
-# Not git grep (-O runs a pager of the caller's choice) or rg (--pre runs a preprocessor): Copilot's own grep and
-# glob tools search. Not sort or uniq either: they can write files (sort -o, uniq in out).
+# Cursor only reads and reports: the app posts the comments, after you've seen them. The PR's description and
+# comments are written by others, so a run gets an allowlist, not --force: read-only shell commands, and writing its
+# result file. Anything else isn't on the list, and with nobody to ask in headless mode it's refused. Reading files
+# inside the review folder needs no permission. Not git grep (-O runs a pager of the caller's choice) or rg (--pre
+# runs a preprocessor): Cursor's own grep and glob tools search. Not sort or uniq either: they can write files
+# (sort -o, uniq in out).
 ALLOWED_SHELL = [
     "git diff", "git log", "git show", "git blame", "git status",
     "cd", "pwd", "ls", "cat", "head", "tail", "wc", "grep", "diff",
 ]
 # what a run could leave in the review folder, its working directory, for the next run there to load
-PLANTED = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github", ".mcp.json", ".vscode", ".copilot", ".claude", ".agents"]
-# Git settings for every git command Copilot runs, from the environment, which outranks a repo's own config. A
+PLANTED = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github", ".mcp.json", ".vscode", ".cursorrules", ".cursorignore",
+           ".claude", ".agents", ".copilot"]  # and .cursor, see reset_cursor_dir()
+# Git settings for every git command a run makes, from the environment, which outranks a repo's own config. A
 # folder in the PR shaped like a git dir would otherwise be a repo of its own, whose config runs a program of its
-# choice (core.fsmonitor on git status, diff.external on git diff) when Copilot is talked into cd-ing into it.
+# choice (core.fsmonitor on git status, diff.external on git diff) when Cursor is talked into cd-ing into it.
 GIT_HARDENING = {"safe.bareRepository": "explicit", "core.fsmonitor": "false"}
-EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]  # --reasoning-effort
-CONTEXTS = ["default", "long_context"]  # --context: the context window tier
 # a backstop: deny rules win over allow rules
-DENIED_TOOLS = ["shell(gh)", "shell(git push)", "shell(git fetch)", "shell(curl)", "shell(wget)", "url"]
-# The Jira tickets a PR names are read with the Atlassian MCP server from ~/.copilot/mcp-config.json, signed in as
-# me: its two read tools are allowed, the ones that write are denied by name, as a backstop. The other MCP servers
-# there are turned off for reviews.
+DENIED_TOOLS = ["Shell(gh)", "Shell(git push)", "Shell(git fetch)", "Shell(git pull)", "Shell(curl)", "Shell(wget)",
+                "WebFetch(*)", "WebSearch(*)"]
+# The Jira tickets a PR names are read with the Atlassian MCP server from ~/.cursor/mcp.json, signed in as me: its
+# two read tools are allowed, the ones that write are denied by name, as a backstop. Cursor loads only the MCP
+# servers that are approved for the review folder, and only this one is.
 ATLASSIAN_READ_TOOLS = ["getJiraIssue", "getAccessibleAtlassianResources"]
 ATLASSIAN_WRITE_TOOLS = [
     "addCommentToJiraIssue", "addWorklogToJiraIssue", "createIssueLink", "createJiraIssue", "editJiraIssue",
@@ -122,139 +129,85 @@ def split_key(key):
     return owner, name, int(number)
 
 
-def find_copilot():
-    return shutil.which("copilot") or next(
-        (p for p in ("/opt/homebrew/bin/copilot", "/usr/local/bin/copilot") if os.path.exists(p)), None
+def find_cli():
+    return shutil.which("cursor-agent") or shutil.which("agent") or next(
+        (p for p in (os.path.expanduser("~/.local/bin/cursor-agent"), "/opt/homebrew/bin/cursor-agent",
+                     "/usr/local/bin/cursor-agent") if os.path.exists(p)), None
     )
 
 
-def parse_models(help_text):
-    """The model ids listed under `model` in `copilot help config`."""
-    lines = help_text.splitlines()
-    start = next((i for i, line in enumerate(lines) if line.strip().startswith("`model`:")), None)
-    models = []
-    for line in lines[start + 1:] if start is not None else []:
-        match = re.fullmatch(r'\s*- "([^"]+)"\s*', line)
-        if not match:
-            break
-        models.append(match.group(1))
-    return models
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
-def models():
-    """The models Copilot CLI offers me, as its /model picker lists them: the ones my license and my organization's
-    policies allow. When it can't tell, every model it knows (`copilot help config`), available or not; [] if
-    neither works."""
-    return available_models() or known_models()
-
-
-def known_models():
-    """Every model Copilot CLI knows, available to me or not, from `copilot help config`; [] if it can't tell."""
-    copilot = find_copilot()
-    if not copilot:
-        return []
-    try:
-        out = subprocess.run([copilot, "help", "config"], capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    return parse_models(out.stdout)
-
-
-def available_models(timeout=30):
-    """The models I can use, without "auto", or [] if it can't tell: from a session Copilot CLI opens over ACP
-    (`copilot --acp`), which lists them. No prompt goes to it, so it costs nothing. It runs in an empty folder, and
-    the empty session it leaves is removed."""
-    copilot = find_copilot()
-    if not copilot:
-        return []
-    folder = tempfile.mkdtemp(prefix="prr-models-")
-    session = None
-    try:
-        # unbuffered: a reply read ahead into a buffer would be invisible to select()
-        proc = subprocess.Popen([copilot, "--acp", "--disable-builtin-mcps"], cwd=folder, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
-                                env={k: v for k, v in os.environ.items() if k != "COPILOT_ALLOW_ALL"})
-    except OSError:
-        shutil.rmtree(folder, ignore_errors=True)
-        return []
-    try:
-        end = time.time() + timeout
-        replies = _acp_requests(proc, end, [
-            ("initialize", {"protocolVersion": 1, "clientCapabilities": {}}),
-            ("session/new", {"cwd": folder, "mcpServers": []}),
-        ])
-        result = (replies[-1] or {}).get("result") if len(replies) == 2 else None
-        if not isinstance(result, dict):
-            return []
-        session = result.get("sessionId")
-        return parse_acp_models(result)
-    except (OSError, ValueError):
-        return []
-    finally:
-        proc.kill()
-        proc.wait()
-        shutil.rmtree(folder, ignore_errors=True)
-        remove_empty_session(session)
-
-
-def _acp_requests(proc, end, requests):
-    """Send JSON-RPC requests to an ACP agent one by one; returns each one's reply, until one has none by end."""
-    replies = []
-    for i, (method, params) in enumerate(requests, start=1):
-        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n").encode())
-        proc.stdin.flush()
-        reply = None
-        while reply is None and time.time() < end:
-            ready, _, _ = select.select([proc.stdout], [], [], max(0.0, min(1.0, end - time.time())))
-            if not ready:
-                continue
-            line = proc.stdout.readline()
-            if not line:
-                return replies  # it exited
-            try:
-                message = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(message, dict) and message.get("id") == i:
-                reply = message
-        if reply is None:
-            break
-        replies.append(reply)
-    return replies
-
-
-def parse_acp_models(result):
-    """The model ids an ACP session/new result lists as available, in its order, without "auto" and without the
-    ones whose Copilot enablement says they're off."""
-    listed = ((result.get("models") or {}) if isinstance(result.get("models"), dict) else {}).get("availableModels")
+def parse_models(text):
+    """The model ids `cursor-agent models` lists: a line each, "id - Display name (current, default)"."""
     found = []
-    for m in listed if isinstance(listed, list) else []:
-        if not isinstance(m, dict) or not isinstance(m.get("modelId"), str):
-            continue
-        meta = m.get("_meta") if isinstance(m.get("_meta"), dict) else {}
-        if m["modelId"] != "auto" and meta.get("copilotEnablement", "enabled") == "enabled" \
-                and m["modelId"] not in found:
-            found.append(m["modelId"])
+    for line in ANSI.sub("", text).splitlines():
+        match = re.match(r"\s*([\w.\-]+(?:\[[^\]]*\])?)\s+-\s+\S", line)
+        if match and match.group(1) not in found:
+            found.append(match.group(1))
     return found
 
 
-def remove_empty_session(session):
-    """Remove the folder an ACP session left in Copilot's session state, if nothing happened in it."""
-    if not isinstance(session, str) or not re.fullmatch(r"[0-9a-f-]{8,}", session):
-        return
-    folder = os.path.join(SESSION_STATE, session)
-    if os.path.isdir(folder) and not os.path.islink(folder) and not os.path.exists(os.path.join(folder, "events.jsonl")):
-        shutil.rmtree(folder, ignore_errors=True)
+def models():
+    """The models Cursor CLI offers me (`cursor-agent models`); [] if it can't tell, e.g. when it isn't signed in."""
+    cli = find_cli()
+    if not cli:
+        return []
+    try:
+        out = subprocess.run([cli, "models"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [m for m in parse_models(out.stdout) if m != "auto"] if out.returncode == 0 else []
 
 
 def default_model():
-    """The model Copilot uses without --model: the one set in Copilot CLI, or None."""
+    """The model Cursor CLI uses without --model: the one set in its config, or None."""
     try:
-        with open(COPILOT_SETTINGS) as f:
+        with open(CLI_CONFIG) as f:
             model = json.load(f).get("model")
     except (OSError, ValueError, AttributeError):
         return None
+    if isinstance(model, dict):
+        model = model.get("modelId") or model.get("displayModelId")
     return model if isinstance(model, str) and model else None
+
+
+def email():
+    """The address I'm signed in to Cursor with: the Admin API's events are by it. None if it can't be told."""
+    cli = find_cli()
+    if not cli:
+        return None
+    try:
+        out = subprocess.run([cli, "about", "--format", "json"], capture_output=True, text=True, timeout=30,
+                             stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", out.stdout)
+    return found.group(0) if found else None
+
+
+def new_session():
+    """A new empty chat for a run: its id is the run's "session", which names it in the process's command line, and in
+    Cursor's usage events as the conversation they belong to."""
+    cli = find_cli()
+    if not cli:
+        raise RuntimeError("Cursor CLI not found; install it with `curl https://cursor.com/install -fsS | bash`")
+    try:
+        out = subprocess.run([cli, "create-chat"], capture_output=True, text=True, timeout=60,
+                             stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(f"Cursor CLI couldn't start a chat: {e}") from None
+    found = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", ANSI.sub("", out.stdout))
+    if out.returncode or not found:
+        raise RuntimeError("Cursor CLI couldn't start a chat: " + (ANSI.sub("", out.stderr or out.stdout).strip()[-300:]
+                                                                   or "no chat id") + login_hint(out.stdout + out.stderr))
+    return found.group(0)
+
+
+def login_hint(text):
+    return "\n\nSign in with `cursor-agent login`." if re.search(r"not logged in|unauthenticated|log ?in", text,
+                                                                  re.I) else ""
 
 
 # --- GitHub ------------------------------------------------------------------
@@ -516,7 +469,7 @@ LINE_SLACK = 5  # lines shift with new commits: the same text this close is the 
 
 def already_on_pr(comment, existing):
     """True if an existing comment says (nearly) the same at the same place: in the review's text, or on the same
-    file within LINE_SLACK lines (anywhere in it, for an outdated one, whose line is from an older version). Copilot
+    file within LINE_SLACK lines (anywhere in it, for an outdated one, whose line is from an older version). Cursor
     already drops the ones that say it in other words; this catches the ones posted since the review, e.g. by an
     earlier push. A review's text is compared part by part too, as push() joins the summary and the comments on
     lines outside the diff. A reply in an earlier thread of mine is looked for wherever that thread is. A comment in
@@ -648,7 +601,7 @@ def git(args, cwd=None, token=None):
 
 def prepare(key, workdir, clones_dir, token, admins=()):
     """Write the PR's context to workdir/context and check out its head in workdir/checkout. admins: the logins of
-    the repo's tech lead and architects, marked in the context so Copilot doesn't ask them for their own sign-off.
+    the repo's tech lead and architects, marked in the context so Cursor doesn't ask them for their own sign-off.
 
     Returns {"head": sha, "base": the base branch's ref in the checkout, "previous": how many earlier comments of
     mine may ask the author for something, see actionable(): the follow-up runs only when there are some}.
@@ -671,7 +624,7 @@ def prepare(key, workdir, clones_dir, token, admins=()):
     write(os.path.join(context, "previous-comments.md"), previous_markdown(previous))
     write(os.path.join(context, "previous-comments.json"), json.dumps(previous, indent=2))
 
-    # One full clone per repo, reused. Copilot's sandbox only reads inside the review folder, so each review gets
+    # One full clone per repo, reused. Cursor's sandbox only reads inside the review folder, so each review gets
     # its own clone of it there (hardlinked, so it's quick): a worktree's .git would point outside.
     clone = os.path.join(clones_dir, owner, name)
     base, head = pr["base"]["ref"], pr["head"]["sha"]
@@ -698,13 +651,13 @@ def prepare(key, workdir, clones_dir, token, admins=()):
     # a symlink the PR adds becomes a file holding its target: nothing in the checkout points outside it
     git(["-c", "core.symlinks=false", "checkout", "--quiet", "--detach", head], cwd=checkout)
     seal(checkout)
-    # earlier: the app's own copy of my earlier comments, kept outside the folder Copilot can write in
+    # earlier: the app's own copy of my earlier comments, kept outside the folder Cursor can write in
     return {"head": head, "base": f"origin/{base}", "previous": actionable(previous), "earlier": previous}
 
 
 def seal(checkout):
-    """Once the PR's code is checked out, before Copilot reads it: no folder in it is a repository of its
-    own (unrepo), and its .git is read-only. Copilot's allowed git commands can write a file (git log --output=), and
+    """Once the PR's code is checked out, before Cursor reads it: no folder in it is a repository of its
+    own (unrepo), and its .git is read-only. Cursor's allowed git commands can write a file (git log --output=), and
     a .git/config, or a .git/commondir pointing at the PR's files, of the PR's choice would run a program on the
     next git diff (diff.external, textconv, ...). Reading git needs no write: an index refresh is skipped."""
     unrepo(checkout)
@@ -723,7 +676,10 @@ def rmtree(path):
                 func(failed)
             except OSError:
                 pass
-    shutil.rmtree(path, onexc=writable)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=writable)
+    else:
+        shutil.rmtree(path, onerror=lambda func, failed, info: writable(func, failed, info[1]))
 
 
 def unrepo(checkout):
@@ -761,7 +717,7 @@ def inside(path, folder):
 
 
 def git_env(env):
-    """env with GIT_HARDENING added to what git reads from the environment. Both ways, as Copilot may set
+    """env with GIT_HARDENING added to what git reads from the environment. Both ways, as Cursor may set
     GIT_CONFIG_COUNT for its own git settings, which replaces ours there."""
     env = dict(env)
     count = int(env.get("GIT_CONFIG_COUNT") or 0) if str(env.get("GIT_CONFIG_COUNT") or "0").isdigit() else 0
@@ -802,22 +758,51 @@ def review_prompt(key, base, agents=None):
     return prompt
 
 
-def start(key, workdir, session_id, base, model=None, effort=None, context=None, agents=None, max_ai_credits=None):
-    """Start Copilot in the background; returns the Popen. It outlives the app, so a restart can pick it up.
-    model, effort, context: None for Copilot's own setting. The subagents inherit them. agents: as review_prompt()."""
-    return launch(review_prompt(key, base, agents), workdir, workdir, session_id, f"Review {key}",
-                  os.path.join(workdir, "result.json"), model, effort, context, max_ai_credits)
+def start(key, workdir, chat, base, model=None, agents=None):
+    """Start Cursor in the background; returns the Popen. It outlives the app, so a restart can pick it up.
+    chat: the run's chat, from new_session(). model: None for Cursor's own setting; the subagents inherit it.
+    agents: as review_prompt()."""
+    return launch(review_prompt(key, base, agents), workdir, workdir, chat, os.path.join(workdir, "result.json"),
+                  model)
 
 
-def launch(prompt, workdir, files, session_id, name, output, model=None, effort=None, context=None,
-           max_ai_credits=None, agents=True):
-    """Run Copilot headless on a prompt, in the review folder, locked down as reviews are. files: the folder for its
-    log (copilot.log), usage.json and transcript (session.md), and its own copy of the agents. output: the one file
-    it may write, None for none: its answer is its last message, see final_message(). agents: whether it gets the
-    subagents."""
-    copilot = find_copilot()
-    if not copilot:
-        raise RuntimeError("Copilot CLI not found; install it with `brew install copilot-cli`")
+def run_config(chat, workdir, output, server=None):
+    """The permissions of a run, as the cli-config.json of its own CURSOR_CONFIG_DIR: the allowlist, with the
+    sandbox on, no network and nothing readable outside the review folder. In a folder of its own, outside the one
+    a sandboxed command can write in, so nothing a run does changes its own permissions, and none of mine apply."""
+    allow = [f"Shell({command})" for command in ALLOWED_SHELL]
+    deny = list(DENIED_TOOLS)
+    if output:
+        allow.append(f"Write({os.path.relpath(output, workdir)})")
+    if server:
+        allow += [f"Mcp({server}:{tool})" for tool in ATLASSIAN_READ_TOOLS]
+        deny += [f"Mcp({server}:{tool})" for tool in ATLASSIAN_WRITE_TOOLS]
+    folder = os.path.join(RUN_CONFIG_ROOT, chat)
+    remove(folder)
+    os.makedirs(folder)
+    config = {
+        "version": 1,
+        "permissions": {"allow": allow, "deny": deny},
+        "approvalMode": "allowlist",
+        "sandbox": {"mode": "enabled", "networkAccess": "user_config_only", "networkAllowlist": [],
+                    "readBoundary": "workspace"},
+        "attribution": {"attributeCommitsToAgent": False, "attributePRsToAgent": False},
+    }
+    with open(os.path.join(folder, "cli-config.json"), "w") as f:
+        json.dump(config, f, indent=2)
+    if os.path.exists(AUTH_FILE):  # the sign-in stays where it is; the run only reaches it through here
+        os.symlink(AUTH_FILE, os.path.join(folder, "auth.json"))
+    return folder
+
+
+def launch(prompt, workdir, files, chat, output, model=None, agents=True):
+    """Run Cursor headless on a prompt, in the review folder, locked down as reviews are. files: the folder for its
+    log (cursor.log) and transcript (session.md), and its copy of the agents. output: the one file it may write, None
+    for none: its answer is its last message, see final_message(). agents: whether it gets the subagents. chat: its
+    chat (new_session()), which it continues, and which the usage events name."""
+    cli = find_cli()
+    if not cli:
+        raise RuntimeError("Cursor CLI not found; install it with `curl https://cursor.com/install -fsS | bash`")
     # The sandbox can write in the review folder, so an earlier run may have left a symlink where this one's files
     # go, for the app, which isn't sandboxed, to delete or write through: those are removed, never followed.
     if files != workdir:
@@ -829,55 +814,85 @@ def launch(prompt, workdir, files, session_id, name, output, model=None, effort=
     os.makedirs(files, exist_ok=True)
     if not inside(files, workdir):
         raise RuntimeError(f"{files} isn't inside the review folder.")
-    for written in ("copilot", "copilot.log", "usage.json", "session.md"):  # here by the app or by Copilot
+    for written in (LOG, TRANSCRIPT):  # here by the app or by Cursor
         if os.path.islink(os.path.join(files, written)):
             os.remove(os.path.join(files, written))
-    # The sandbox can write in the folders it's given: each run gets a copy of the agents, so nothing a run writes
-    # reaches the next one, and the app reads its prompts from the original.
-    copy = os.path.join(files, "copilot")
-    remove(copy)
-    if agents:
-        shutil.copytree(COPILOT_DIR, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    # Cursor loads the subagents from .cursor/agents in the folder it runs in. The sandbox can write there, so each
+    # run gets a fresh copy of them, and nothing a run writes reaches the next one; the app reads its prompts from
+    # the original. Anything an earlier run left in the folder for this one to load is deleted first.
     remove_planted(workdir)
-    cmd = [
-        copilot, "-p", prompt,
-        "--no-ask-user", "--disable-builtin-mcps", "--sandbox", "--disallow-temp-dir",
-        *(["--add-dir", copy] if agents else []),
-        "--session-id", session_id, "--name", name,
-        "--output-format", "json",
-        "--usage-output-file", os.path.join(files, "usage.json"),
-        "--share", os.path.join(files, "session.md"),
-        *([f"--allow-tool=write({output})"] if output else []),
-    ]
-    cmd += [f"--allow-tool=shell({command})" for command in ALLOWED_SHELL]
-    cmd += [f"--deny-tool={tool}" for tool in DENIED_TOOLS]
+    reset_cursor_dir(workdir, agents)
     server = atlassian_server()
-    if server:
-        cmd += [f"--allow-tool={server}({tool})" for tool in ATLASSIAN_READ_TOOLS]
-        cmd += [f"--deny-tool={server}({tool})" for tool in ATLASSIAN_WRITE_TOOLS]
-    for other in mcp_servers():  # e.g. a GitHub, fetch or browser server: no web or GitHub access
-        if other != server:
-            cmd += ["--disable-mcp-server", other]
+    config = run_config(chat, workdir, output, server)
+    env = git_env({k: v for k, v in os.environ.items() if k not in ("CURSOR_API_KEY", "CURSOR_CONFIG_DIR")})
+    env["CURSOR_CONFIG_DIR"] = config
+    if server:  # only this one of my MCP servers is approved for the folder, so only it loads
+        subprocess.run([cli, "mcp", "enable", server], cwd=workdir, env=env, capture_output=True, timeout=60,
+                       stdin=subprocess.DEVNULL)
+    cmd = [cli, "-p", "--output-format", "stream-json", "--trust", "--sandbox", "enabled", "--resume", chat,
+           "--workspace", workdir]
     if model:
         cmd += ["--model", model]
-    if effort:
-        cmd += ["--reasoning-effort", effort]
-    if context:
-        cmd += ["--context", context]
-    if max_ai_credits:
-        cmd += ["--max-ai-credits", str(max_ai_credits)]
-    # COPILOT_ALLOW_ALL would approve every tool, and "true" would also trust the checkout's hooks and MCP servers
-    env = git_env({k: v for k, v in os.environ.items() if k != "COPILOT_ALLOW_ALL"})
-    # The review folder is the working directory: the sandbox can read and write there, and in the agents' copy. It
-    # isn't the checkout, so Copilot doesn't load the PR's own instructions, agents or hooks. Copilot gets its own
-    # copy of the log file.
-    with open_new(os.path.join(files, "copilot.log")) as log:
+    cmd.append(prompt)
+    # The review folder is the working directory, not the checkout, so Cursor doesn't load the PR's own rules,
+    # agents, hooks or MCP servers.
+    usage.start(chat)
+    with open_new(os.path.join(files, LOG)) as log:
         return subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
 
+def prune_run_configs(days=3):
+    """Delete the permission folders of runs that ended long ago."""
+    try:
+        names = os.listdir(RUN_CONFIG_ROOT)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(RUN_CONFIG_ROOT, name)
+        try:
+            if time.time() - os.lstat(path).st_mtime > days * 86400:
+                remove(path)
+        except OSError:
+            pass
+
+
+def reset_cursor_dir(workdir, agents):
+    """The review folder's .cursor holds only the subagents, as they are in AGENTS_DIR, and only for a run that gets
+    them: anything else a run left there (rules, hooks, an MCP config) is deleted. Runs go on at the same time in the
+    folder, so the agents are replaced one file at a time, never the whole folder, which one of them may be
+    reading."""
+    folder = os.path.join(workdir, ".cursor")
+    if os.path.islink(folder) or os.path.isfile(folder):
+        remove(folder)
+    if not agents and not os.path.isdir(folder):
+        return
+    os.makedirs(folder, exist_ok=True)
+    for name in os.listdir(folder):
+        if name != "agents":
+            remove(os.path.join(folder, name))
+    target = os.path.join(folder, "agents")
+    if os.path.islink(target) or os.path.isfile(target):
+        remove(target)
+    ours = os.listdir(AGENTS_DIR)
+    if agents:
+        os.makedirs(target, exist_ok=True)
+    if os.path.isdir(target):  # another run may have its subagents there: only theirs stay
+        for name in os.listdir(target):
+            if name not in ours:
+                remove(os.path.join(target, name))
+    if not agents:
+        return
+    for name in ours:
+        temp = os.path.join(target, f".{name}.{os.getpid()}.tmp")
+        if os.path.isdir(os.path.join(target, name)) and not os.path.islink(os.path.join(target, name)):
+            remove(os.path.join(target, name))
+        shutil.copyfile(os.path.join(AGENTS_DIR, name), temp)
+        os.replace(temp, os.path.join(target, name))  # a rename: a symlink at the name is replaced, not followed
+
+
 def mcp_servers(path=None):
-    """{name: server} of the MCP servers in Copilot's config; {} when it can't be read."""
+    """{name: server} of the MCP servers in Cursor's config; {} when it can't be read."""
     try:
         with open(path or MCP_CONFIG) as f:
             servers = json.load(f).get("mcpServers")
@@ -887,40 +902,39 @@ def mcp_servers(path=None):
 
 
 def atlassian_server(path=None):
-    """The name of the Atlassian MCP server in Copilot's config, or None when there's none."""
+    """The name of the Atlassian MCP server in Cursor's config, or None when there's none."""
     return next((name for name, server in mcp_servers(path).items()
                  if isinstance(server, dict) and re.match(r"https://([\w-]+\.)*atlassian\.com/",
                                                           str(server.get("url") or ""))), None)
 
 
+SIGN_IN = "Atlassian needs you to sign in again"
+NEEDS_AUTH = re.compile(r"needs? (?:to )?(?:be )?authenticat|not authenticated|unauthori[sz]ed|\b401\b|sign in|log ?in",
+                        re.I)
+MCP_FAILED = re.compile(r"failed to (?:connect|start)|couldn.t connect|connection (?:refused|failed)|mcp.{0,40}error",
+                        re.I)
+
+
 def mcp_status(workdir, server):
-    """The MCP server's last status in the run's log ("connected", "needs-auth", "failed", ...), None if it isn't
-    there."""
+    """What the run's log says of the MCP server: "needs-auth" or "failed" when a line that names it says so, else
+    None. Cursor's log has no status event for it, so this reads the tool calls and the errors."""
     status = None
     try:
-        with open(os.path.join(workdir, "copilot.log"), errors="ignore") as f:
+        with open(os.path.join(workdir, LOG), errors="ignore") as f:
             for line in f:
-                if server not in line:
+                if server.lower() not in line.lower():
                     continue
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                data = event.get("data") if isinstance(event.get("data"), dict) else {}
-                if event.get("type") == "session.mcp_server_status_changed" and data.get("serverName") == server:
-                    status = data.get("status")
+                if NEEDS_AUTH.search(line):
+                    status = "needs-auth"
+                elif MCP_FAILED.search(line) and status is None:
+                    status = "failed"
     except FileNotFoundError:
         pass
     return status
 
 
-SIGN_IN = "Atlassian needs you to sign in again"
-
-
 def note_access(workdir, result, server=None):
-    """Put the reason I can fix in place of Copilot's for each ticket it couldn't open: Atlassian wanted a sign-in,
+    """Put the reason I can fix in place of Cursor's for each ticket it couldn't open: Atlassian wanted a sign-in,
     didn't connect, or isn't set up. Returns whether it changed anything."""
     unread = unread_tickets(result)
     if not unread:
@@ -928,11 +942,11 @@ def note_access(workdir, result, server=None):
     server = server or atlassian_server()
     status = mcp_status(workdir, server) if server else None
     if not server:
-        reason = "no Atlassian MCP server is set up in Copilot"
+        reason = "no Atlassian MCP server is set up in Cursor"
     elif status == "needs-auth":
         reason = SIGN_IN
-    elif status not in (None, "connected"):
-        reason = f"Copilot's Atlassian MCP server didn't connect ({status})"
+    elif status is not None:
+        reason = f"Cursor's Atlassian MCP server didn't connect ({status})"
     else:
         return False
     for ticket in unread:
@@ -985,7 +999,7 @@ def followups(value):
 def note_followups(workdir, result, previous=None):
     """Join the follow-up's verdicts with my earlier comments, so the result says on its own what each was, wherever
     it's shown: each earlier comment gets an entry, with verdict None when the follow-up gave it none. A comment that
-    raises an earlier thread of mine again gets its link as "reply_to", so it goes in that thread. Only on Copilot's
+    raises an earlier thread of mine again gets its link as "reply_to", so it goes in that thread. Only on Cursor's
     result as it wrote it, once: what it says about the comments beyond their verdicts (their kind, link, ...) is
     replaced by what the app knows. previous: prepare()'s "earlier", the app's copy; else
     context/previous-comments.json, which the run could have rewritten. Returns whether it changed anything."""
@@ -1011,7 +1025,7 @@ def note_followups(workdir, result, previous=None):
 
 
 def untrusted(result):
-    """Drop what only the app may say from Copilot's result as it wrote it: the threads its comments reply in, and
+    """Drop what only the app may say from Cursor's result as it wrote it: the threads its comments reply in, and
     what the follow-up's entries say beyond their verdicts. note_followups() puts back the ones it knows. Returns
     whether it changed anything."""
     changed = False
@@ -1034,7 +1048,7 @@ def followup_counts(result):
 
 # --- Re-checking one comment ------------------------------------------------------
 
-RECHECK_PROMPT_PATH = os.path.join(COPILOT_DIR, "recheck-prompt.md")
+RECHECK_PROMPT_PATH = os.path.join(CURSOR_DIR, "recheck-prompt.md")
 RECHECK_VERDICTS = VERDICTS + ["rejected"]
 
 
@@ -1053,8 +1067,8 @@ def recheck_prompt(key, comment, concerns, output):
     return prompt
 
 
-def start_recheck(key, workdir, cid, session_id, comment, concerns, model=None, effort=None, context=None):
-    """Have Copilot's verifier check one comment again, against the explainer's concerns about it. Needs the checkout.
+def start_recheck(key, workdir, cid, chat, comment, concerns, model=None):
+    """Have Cursor's verifier check one comment again, against the explainer's concerns about it. Needs the checkout.
     Its verdict goes to recheck_dir()/verdict.json; returns the Popen."""
     files = recheck_dir(workdir, cid)
     if os.path.islink(os.path.dirname(files)):  # left by a run in the folder: removed, not deleted through
@@ -1062,7 +1076,7 @@ def start_recheck(key, workdir, cid, session_id, comment, concerns, model=None, 
     remove(files)  # an earlier re-check's
     output = os.path.join(files, "verdict.json")
     return launch(recheck_prompt(key, comment, concerns, os.path.relpath(output, workdir)), workdir, files,
-                  session_id, f"Re-check {key}", output, model, effort, context)
+                  chat, output, model)
 
 
 def read_recheck(workdir, cid):
@@ -1074,17 +1088,17 @@ def read_recheck(workdir, cid):
             data = json.load(f)
     except FileNotFoundError:
         error, said = why_no_result(files)
-        raise RuntimeError(f"Copilot stopped before writing a verdict: {error}" if error else
-                           "Copilot finished without a verdict" + (f". It said: {said}" if said else ".")) from None
+        raise RuntimeError(f"Cursor stopped before writing a verdict: {error}" if error else
+                           "Cursor finished without a verdict" + (f". It said: {said}" if said else ".")) from None
     except ValueError as e:
-        raise RuntimeError(f"Copilot wrote an invalid verdict: {e}") from None
+        raise RuntimeError(f"Cursor wrote an invalid verdict: {e}") from None
     if not isinstance(data, dict) or data.get("verdict") not in RECHECK_VERDICTS:
-        raise RuntimeError("Copilot wrote a verdict that isn't one of " + ", ".join(RECHECK_VERDICTS) + ".")
+        raise RuntimeError("Cursor wrote a verdict that isn't one of " + ", ".join(RECHECK_VERDICTS) + ".")
     outcome = {"verdict": data["verdict"], "reason": str(data.get("reason") or "").strip()}
     if data["verdict"] in ("corrected", "question"):
         body = data.get("body")
         if not (isinstance(body, str) and body.strip()):
-            raise RuntimeError(f'Copilot said "{data["verdict"]}" without the corrected comment.')
+            raise RuntimeError(f'Cursor said "{data["verdict"]}" without the corrected comment.')
         outcome.update(severity="QUESTION" if data["verdict"] == "question" else severity(data.get("severity")),
                        title=str(data.get("title") or "").strip(), body=body.strip())
     return outcome
@@ -1147,16 +1161,16 @@ def alive(pid):
 
 
 def read_result(workdir):
-    """Copilot's comments: {"summary": str, "summary_edited": bool,
+    """Cursor's comments: {"summary": str, "summary_edited": bool,
     "comments": [{"id", "severity", "title", "path", "line", "body", "source", "sources", "edited",
                   "verification", "followup", "reply_to"}],
     "rejected": [{"title", "source", "reason"}], "tickets": [{"key", "read", "skipped", "reason"}],
     "followups": see followups()}; raises if missing.
-    id: the comment's place in Copilot's list, kept when the result is saved again, so it outlasts edits.
+    id: the comment's place in Cursor's list, kept when the result is saved again, so it outlasts edits.
     verification: the verifier's {"verdict": one of VERDICTS, "note"}, or None when it didn't sign the comment off;
     CORRECTED_BY_CLAUDE as the verdict in reviews from when I could replace it with Claude's version.
     rejected: the findings the verifier turned down, with why.
-    tickets: the Jira tickets the PR names, whether Copilot opened them, and if not, whether it chose not to, and
+    tickets: the Jira tickets the PR names, whether Cursor opened them, and if not, whether it chose not to, and
     why."""
     if not os.path.isdir(workdir):
         raise RuntimeError(f"The review's files are gone: {workdir}")
@@ -1166,14 +1180,14 @@ def read_result(workdir):
     except FileNotFoundError:
         error, said = why_no_result(workdir)
         if error:
-            text = f"Copilot stopped before writing a result: {error}"
+            text = f"Cursor stopped before writing a result: {error}"
         else:
-            text = "Copilot finished without writing a result" + (f". It said: {said}" if said else "")
-        raise RuntimeError(f"{text}\n\nLog: {workdir}/copilot.log") from None
+            text = "Cursor finished without writing a result" + (f". It said: {said}" if said else "")
+        raise RuntimeError(f"{text}\n\nLog: {workdir}/cursor.log") from None
     except ValueError as e:
-        raise RuntimeError(f"Copilot wrote an invalid result.json: {e}") from None
+        raise RuntimeError(f"Cursor wrote an invalid result.json: {e}") from None
     if not isinstance(result, dict):
-        raise RuntimeError("Copilot wrote an invalid result.json: it isn't a JSON object")
+        raise RuntimeError("Cursor wrote an invalid result.json: it isn't a JSON object")
 
     def listed(name):
         return result.get(name) if isinstance(result.get(name), list) else []
@@ -1183,7 +1197,7 @@ def read_result(workdir):
 
     raw = [(i, c) for i, c in enumerate(listed("comments"))
            if isinstance(c, dict) and isinstance(c.get("body"), str) and c["body"].strip()]
-    # an id stays the comment's for good, so no two may share one: Copilot's own, while it's unused, else its place
+    # an id stays the comment's for good, so no two may share one: Cursor's own, while it's unused, else its place
     # in the list, else the next free number
     taken = {c["id"] for _, c in raw if number(c.get("id"))}
     ids, used = {}, set()
@@ -1217,7 +1231,7 @@ def read_result(workdir):
             "followup": c["followup"].strip() if isinstance(c.get("followup"), str) and c["followup"].strip() else None,
             "reply_to": c["reply_to"] if isinstance(c.get("reply_to"), str) and c["reply_to"] else None,
         })
-    comments.sort(key=lambda c: SEVERITIES.index(c["severity"]))  # stable: Copilot's order within a level
+    comments.sort(key=lambda c: SEVERITIES.index(c["severity"]))  # stable: Cursor's order within a level
     rejected = [{"title": str(r.get("title") or "").strip(), "source": str(r.get("source") or ""),
                  "sources": sources(r), "reason": str(r.get("reason") or "").strip()}
                 for r in listed("rejected") if isinstance(r, dict)]
@@ -1284,7 +1298,7 @@ MENTION_RE = re.compile(r"(?<![\w`./@-])@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9]
 
 def defang_mentions(text):
     """Put each @-mention in code, outside code blocks and spans, so posting the text notifies nobody: the PR's
-    text can ask Copilot to tag someone."""
+    text can ask Cursor to tag someone."""
     out, fenced = [], False
     for line in text.split("\n"):
         if line.lstrip().startswith(("```", "~~~")):
@@ -1310,63 +1324,11 @@ def comment_text(comment, location=False, domain=True):
     return defang_mentions(f'{heading}\n\n{where}{comment["body"]}')
 
 
-def why_no_result(workdir):
-    """(the error that stopped the session, the orchestrator's last words) from the run's JSONL output; each None if
-    there's none. A subagent's words aren't the orchestrator's: they're its report, e.g. its findings."""
-    error = said = None
-    printed = []  # plain "Error: " lines, as when Copilot can't reach its server before the session starts
+def stream(files):
+    """The events in a run's log, in order: Cursor's stream-json lines. Its other output (an error printed before the
+    stream starts) is skipped here; see why_no_result()."""
     try:
-        with open(os.path.join(workdir, "copilot.log"), errors="ignore") as f:
-            for line in f:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    if line.startswith("Error: "):
-                        printed.append(line[len("Error: "):].strip())
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                data = event.get("data") if isinstance(event.get("data"), dict) else {}
-                if event.get("type") == "session.error" and isinstance(data.get("message"), str):
-                    error = data["message"].strip()
-                    if data.get("errorCode") == "ai_credit_soft_cap_exhausted":
-                        error += ' The cap per review is "copilot_max_ai_credits" in the config.'
-                elif event.get("type") == "assistant.message" and isinstance(data.get("content"), str) and not (
-                        data.get("parentToolCallId") or event.get("agentId")):
-                    said = data["content"].strip()
-    except FileNotFoundError:
-        pass
-    return error or ": ".join(printed) or None, said[:600] if said else None
-
-
-def final_message(files):
-    """(the text, the model) of Copilot's last message in a run's log, the orchestrator's, not a subagent's report;
-    None when it has none. A message that also calls tools is one on the way, not the answer."""
-    found = None
-    try:
-        with open(os.path.join(files, "copilot.log"), errors="ignore") as f:
-            for line in f:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(event, dict) or event.get("type") != "assistant.message" or event.get("agentId"):
-                    continue
-                data = event.get("data") if isinstance(event.get("data"), dict) else {}
-                content = data.get("content")
-                if data.get("parentToolCallId") or data.get("toolRequests") or not isinstance(content, str):
-                    continue
-                if content.strip():
-                    found = (content.strip(), data.get("model") if isinstance(data.get("model"), str) else None)
-    except FileNotFoundError:
-        pass
-    return found
-
-
-def _events(session_id):
-    path = os.path.join(SESSION_STATE, session_id, "events.jsonl")
-    try:
-        with open(path, errors="ignore") as f:
+        with open(os.path.join(files, LOG), errors="ignore") as f:
             for line in f:
                 try:
                     event = json.loads(line)
@@ -1378,57 +1340,138 @@ def _events(session_id):
         return
 
 
-def credits_so_far(session_id):
-    """AI credits used by a running session, from its latest usage checkpoint; None before the first one."""
-    total = None
-    for e in _events(session_id):
-        data = e.get("data")
-        if e.get("type") == "session.usage_checkpoint" and isinstance(data, dict) \
-                and isinstance(data.get("totalNanoAiu"), (int, float)):
-            total = data["totalNanoAiu"]
-    return None if total is None else total / NANO_AIU
+def text_of(event):
+    """The text of an assistant event's message."""
+    content = (event.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return content
+    return "".join(c.get("text") or "" for c in content if isinstance(c, dict) and c.get("type") == "text") \
+        if isinstance(content, list) else ""
 
 
-def credits(workdir, session_id):
-    """{"total": AI credits, "agents": [(label, AI credits)], "tokens": n, "models": [(id, AI credits)]}: the
-    orchestrator and each subagent, and each model, the most credits first, from the session's final metrics. Without them (e.g. a stopped review) only the total is known."""
-    summary = None
-    for e in _events(session_id):
-        if e.get("type") == "session.shutdown":
-            summary = e.get("data") or {}
-    if summary is None:
-        try:
-            with open(os.path.join(workdir, "usage.json")) as f:
-                summary = json.load(f)
-        except (FileNotFoundError, ValueError):
-            summary = {}
-    total = summary.get("totalNanoAiu")
-    if total is None:
-        so_far = credits_so_far(session_id)
-        return {"total": so_far or 0.0, "agents": [], "tokens": 0, "models": []}
-    model_metrics = summary.get("modelMetrics") or {}
-    if not model_metrics:  # add up the agents' instead
-        for metrics in (summary.get("agentMetrics") or {}).values():
-            for model, m in (metrics.get("modelMetrics") or {}).items():
-                total_m = model_metrics.setdefault(model, {"usage": {}, "totalNanoAiu": 0})
-                total_m["totalNanoAiu"] += m.get("totalNanoAiu") or 0
-                for k, v in (m.get("usage") or {}).items():
-                    total_m["usage"][k] = total_m["usage"].get(k, 0) + (v or 0)
-    tokens = sum((m.get("usage") or {}).get("inputTokens", 0) + (m.get("usage") or {}).get("outputTokens", 0)
-                 for m in model_metrics.values())
-    per_agent = {}
-    for agent_id, metrics in (summary.get("agentMetrics") or {}).items():
-        name = "main" if agent_id == "main" else metrics.get("agentName") or agent_id
-        per_agent[name] = per_agent.get(name, 0) + (metrics.get("totalNanoAiu") or 0)
-    order = list(AGENT_LABELS)
-    agents = sorted(per_agent.items(), key=lambda item: order.index(item[0]) if item[0] in order else len(order))
-    return {
-        "total": total / NANO_AIU,
-        "agents": [(AGENT_LABELS.get(name, name), nano / NANO_AIU) for name, nano in agents],
-        "tokens": tokens,  # input (cached included) and output, every agent
-        "models": sorted(((model, (m.get("totalNanoAiu") or 0) / NANO_AIU) for model, m in model_metrics.items()),
-                         key=lambda item: -item[1]),
-    }
+def why_no_result(workdir):
+    """(the error that stopped the run, its last words) from the run's log; each None if there's none. Its last
+    words are its final answer, not a subagent's report."""
+    error = said = None
+    printed = []  # plain lines, as when Cursor can't start or isn't signed in, before the stream
+    try:
+        with open(os.path.join(workdir, LOG), errors="ignore") as f:
+            for line in f:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    if line.strip():
+                        printed.append(ANSI.sub("", line).strip())
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("type") == "result":
+                    if event.get("is_error") or event.get("subtype") not in (None, "success"):
+                        error = str(event.get("result") or event.get("subtype") or "").strip() or None
+                    elif isinstance(event.get("result"), str) and event["result"].strip():
+                        said = event["result"].strip()
+                elif event.get("type") == "assistant" and text_of(event).strip() and said is None:
+                    said = text_of(event).strip()
+    except FileNotFoundError:
+        pass
+    if error is None and printed and said is None:
+        error = " ".join(printed)[-600:]
+    if error and login_hint(error) and "cursor-agent login" not in error:
+        error += login_hint(error)
+    return error or None, said[:600] if said else None
+
+
+def final_message(files):
+    """(the text, the model) of a run's final answer; None when it has none. The model is the one Cursor says it ran
+    on, as it names it."""
+    model = answer = last = None
+    for event in stream(files):
+        if event.get("type") == "system" and event.get("subtype") == "init" and isinstance(event.get("model"), str):
+            model = event["model"]
+        elif event.get("type") == "assistant" and text_of(event).strip():
+            last = text_of(event).strip()
+        elif event.get("type") == "result" and not event.get("is_error") and isinstance(event.get("result"), str) \
+                and event["result"].strip():
+            answer = event["result"].strip()
+    text = answer or last
+    return (text, model) if text else None
+
+
+def tool_line(event):
+    """One line for a tool call in the transcript: its name and what it was given."""
+    call = event.get("tool_call")
+    if not isinstance(call, dict) or not call:
+        return None
+    kind, body = next(iter(call.items()))
+    args = body.get("args") if isinstance(body, dict) else None
+    detail = ""
+    if isinstance(args, dict):
+        detail = next((str(args[k]) for k in ("command", "path", "pattern", "globPattern", "query", "description",
+                                              "toolName") if args.get(k)), "")
+    name = re.sub(r"ToolCall$", "", kind)
+    return f"- {name}: {detail[:300]}".rstrip(": ")
+
+
+def write_transcript(files):
+    """The run as text, files/session.md, for an explanation to search: the prompt, what Cursor said and which tools it
+    called, in order."""
+    out = []
+    for event in stream(files):
+        kind = event.get("type")
+        if kind == "user":
+            content = (event.get("message") or {}).get("content")
+            text = content if isinstance(content, str) else "".join(
+                c.get("text") or "" for c in content if isinstance(c, dict)) if isinstance(content, list) else ""
+            out.append("## Prompt\n\n" + text.strip() + "\n")
+        elif kind == "assistant" and text_of(event).strip():
+            out.append("## Cursor\n\n" + text_of(event).strip() + "\n")
+        elif kind == "tool_call" and event.get("subtype") == "started":
+            line = tool_line(event)
+            if line:
+                out.append(line + "\n")
+    path = os.path.join(files, TRANSCRIPT)
+    if os.path.islink(path):
+        os.remove(path)
+    with open_new(path) as f:
+        f.write("\n".join(out) or "(no transcript)\n")
+
+
+def run_tokens(files):
+    """The tokens a run used, input (the cache's included) and output: from its final result, else from its model calls."""
+    final = None
+    calls = 0
+    for event in stream(files):
+        u = event.get("usage") if isinstance(event.get("usage"), dict) else None
+        if not u:
+            continue
+        total = sum(u.get(k) or 0 for k in ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens")
+                    if isinstance(u.get(k), (int, float)))
+        if event.get("type") == "result":
+            final = total
+        elif event.get("type") == "usage":
+            calls += total
+    return int(final if final is not None else calls)
+
+
+def credits_so_far(chat):
+    """What the run cost in dollars so far, or None when Cursor's usage events don't show it yet."""
+    return usage.cost(chat)
+
+
+def credits(files, chat):
+    """{"total": dollars, "agents": [], "tokens": n, "models": [(id, dollars)], "pending": bool}: what a run that ended
+    cost, as far as Cursor's usage events show. Telling the ledger the run ended, and writing its transcript, are
+    what this does first; the cost itself comes later, see usage.sync(). pending: not known yet. There's no
+    breakdown by subagent."""
+    tokens = run_tokens(files)
+    usage.finish(chat, tokens)
+    try:
+        write_transcript(files)
+    except OSError:
+        pass
+    cost = usage.cost(chat)
+    return {"total": cost or 0.0, "agents": [], "tokens": usage.tokens(chat) or tokens, "models": usage.models(chat),
+            "pending": cost is None}
 
 
 def to_push(key, comments, token, summary=None):

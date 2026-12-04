@@ -1,9 +1,9 @@
-"""Explanations of review comments, in plain words, by Copilot CLI on the same license and AI credits as the reviews,
-with a model, effort and context of their own.
+"""Explanations of review comments, in plain words, by Cursor CLI on the same account as the reviews, with a model
+of their own.
 
-Each one runs Copilot in the review's folder, locked down as reviews are (see copilot_review.launch), where it can
+Each one runs Cursor in the review's folder, locked down as reviews are (see cursor_review.launch), where it can
 read the PR's context, the reviewer's transcript and a checkout of the PR's head. It gets no subagents and writes
-nothing: its answer is its last message, in explain/<comment id>/copilot.log. Nothing here touches AppKit; the app
+nothing: its answer is its last message, in explain/<comment id>/cursor.log. Nothing here touches AppKit; the app
 calls these from worker threads.
 """
 import hashlib
@@ -13,9 +13,9 @@ import re
 import subprocess
 import threading
 
-import copilot_review
+import cursor_review
 
-PROMPT_PATH = os.path.join(copilot_review.COPILOT_DIR, "explain-prompt.md")
+PROMPT_PATH = os.path.join(cursor_review.CURSOR_DIR, "explain-prompt.md")
 RECHECK_PART_RE = re.compile(r"\{\{#recheck\}\}\n(.*?)\{\{/recheck\}\}\n", re.DOTALL)  # of the prompt
 
 _lock = threading.Lock()
@@ -44,13 +44,13 @@ def comment_markdown(comment, sources=None):
 
 
 def explain_prompt(key, comment, sources=None, rechecked=None):
-    """rechecked: what Copilot's re-check that kept this comment answered, {"concern" or None, "reason"}."""
+    """rechecked: what Cursor's re-check that kept this comment answered, {"concern" or None, "reason"}."""
     with open(PROMPT_PATH) as f:
         prompt = f.read()
     prompt = RECHECK_PART_RE.sub(lambda part: part.group(1) if rechecked else "", prompt)
     values = {"key": key, "comment": comment_markdown(comment, sources)}
     if rechecked:
-        values.update(earlier_concern=rechecked["concern"] or "(not recorded)", copilot_reason=rechecked["reason"])
+        values.update(earlier_concern=rechecked["concern"] or "(not recorded)", recheck_reason=rechecked["reason"])
     for name, value in values.items():
         prompt = prompt.replace("{{" + name + "}}", value)
     return prompt
@@ -91,16 +91,16 @@ def acquire_checkout(workdir, clone, head):
             if os.path.isdir(os.path.join(checkout, ".git")) and subprocess.run(
                     ["git", "rev-parse", "HEAD"], cwd=checkout, capture_output=True, text=True).stdout.strip() == head:
                 return
-            copilot_review.remove_checkout(workdir)
+            cursor_review.remove_checkout(workdir)
             if subprocess.run(["git", "cat-file", "-e", f"{head}^{{commit}}"], cwd=clone,
                               capture_output=True).returncode:
                 raise RuntimeError("The reviewed commit is gone from the repo's local clone. Discard the review "
                                    "and review the PR again.")
-            with copilot_review.CLONE_LOCKS.setdefault(clone, threading.Lock()):
-                copilot_review.git(["clone", "--local", "--no-checkout", "--quiet", clone, checkout])
+            with cursor_review.CLONE_LOCKS.setdefault(clone, threading.Lock()):
+                cursor_review.git(["clone", "--local", "--no-checkout", "--quiet", clone, checkout])
             # a symlink the PR adds becomes a file holding its target: nothing in the checkout points outside it
-            copilot_review.git(["-c", "core.symlinks=false", "checkout", "--quiet", "--detach", head], cwd=checkout)
-            copilot_review.seal(checkout)  # as the review's own checkout was
+            cursor_review.git(["-c", "core.symlinks=false", "checkout", "--quiet", "--detach", head], cwd=checkout)
+            cursor_review.seal(checkout)  # as the review's own checkout was
         except Exception:
             with _lock:
                 _count_out(workdir)
@@ -124,7 +124,7 @@ def release_checkout(workdir, remove=True):
         with _lock:
             last = _count_out(workdir)
         if last:
-            copilot_review.remove_checkout(workdir)
+            cursor_review.remove_checkout(workdir)
 
 
 def remove_unused_checkout(workdir):
@@ -134,21 +134,21 @@ def remove_unused_checkout(workdir):
         with _lock:
             unused = not _checkout_users.get(workdir)
         if unused:
-            copilot_review.remove_checkout(workdir)
+            cursor_review.remove_checkout(workdir)
 
 
-# --- Running Copilot ---------------------------------------------------------------
+# --- Running Cursor ---------------------------------------------------------------
 
-def start(key, workdir, cid, session_id, comment, model=None, effort=None, context=None, sources=None,
-          rechecked=None):
-    """Start Copilot in the background; returns the Popen. Its answer goes to explain_dir()'s copilot.log.
-    model, effort, context: None for Copilot's own setting. rechecked: see explain_prompt."""
+def start(key, workdir, cid, chat, comment, model=None, sources=None, rechecked=None):
+    """Start Cursor in the background; returns the Popen. Its answer goes to explain_dir()'s cursor.log.
+    chat: its chat, from cursor_review.new_session(). model: None for Cursor's own setting. rechecked: see
+    explain_prompt."""
     files = explain_dir(workdir, cid)
     if os.path.islink(os.path.dirname(files)):  # left by a run in the folder: removed, not deleted through
         os.remove(os.path.dirname(files))
-    copilot_review.remove(files)  # an earlier explanation's: this one replaces it
-    return copilot_review.launch(explain_prompt(key, comment, sources, rechecked), workdir, files, session_id,
-                                 f"Explain {key}", None, model, effort, context, agents=False)
+    cursor_review.remove(files)  # an earlier explanation's: this one replaces it
+    return cursor_review.launch(explain_prompt(key, comment, sources, rechecked), workdir, files, chat,
+                                 None, model, agents=False)
 
 
 def read(workdir, cid):
@@ -157,10 +157,10 @@ def read(workdir, cid):
     files = explain_dir(workdir, cid)
     if not os.path.isdir(files):
         raise RuntimeError("The explanation is gone.")
-    found = copilot_review.final_message(files)
+    found = cursor_review.final_message(files)
     if not found:
-        error, _ = copilot_review.why_no_result(files)
-        raise RuntimeError(f"Copilot stopped without an answer{': ' + error if error else '.'}")
+        error, _ = cursor_review.why_no_result(files)
+        raise RuntimeError(f"Cursor stopped without an answer{': ' + error if error else '.'}")
     text, model = found
     text, verdict = split_verdict(text)
     correction, text = split_correction(text)  # first: what it quotes isn't the explanation's concern
@@ -180,7 +180,7 @@ def split_correction(text):
     parts = CORRECTION_PARTS_RE.fullmatch(match.group(1)) if match else None
     if not parts:
         return None, text
-    correction = {"severity": copilot_review.severity(parts.group(1)), "title": parts.group(2).strip(" *_"),
+    correction = {"severity": cursor_review.severity(parts.group(1)), "title": parts.group(2).strip(" *_"),
                   "body": parts.group(3).strip()}
     return correction, (text[:match.start()] + "\n\n" + text[match.end():]).strip()
 

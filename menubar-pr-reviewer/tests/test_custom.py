@@ -76,7 +76,7 @@ def test_stays_in_to_review_while_its_review_lasts(app, started):
     load(app)
     app._got_pr(OTHER, other_pr(), None)
     app._apply({"acme/web": {"prs": []}}, None, {OTHER: other_pr(review="COMMENTED", threads=(0, 1))})
-    assert OTHER in app._groups()[0]  # the review I pushed by hand on GitHub, but Copilot's isn't done
+    assert OTHER in app._groups()[0]  # the review I pushed by hand on GitHub, but Cursor's isn't done
     del app.state["reviews"][OTHER]
     assert OTHER in app._groups()[1]
 
@@ -132,7 +132,7 @@ def test_my_own_pr_isnt_approved_automatically(app, monkeypatch):
 
 @pytest.fixture
 def off_the_list(app):
-    """bob's PRs: reviewed by Copilot (1), and on GitHub (2); then the allow list in use leaves bob out."""
+    """bob's PRs: reviewed by Cursor (1), and on GitHub (2); then the allow list in use leaves bob out."""
     load(app, make_pr(1, author="bob"), make_pr(2, author="bob", review="COMMENTED"), make_pr(3, author="ann"))
     app.state["reviews"][key(1)] = {"status": "done", "session": "s", "started": NOW, "comments": 0,
                                     "credits": {"total": 1.0, "agents": []}}
@@ -151,7 +151,7 @@ def test_removing_one_hides_it(off_the_list, monkeypatch):
     app = off_the_list
     monkeypatch.setattr(app, "_drop_review", lambda k: app.state["reviews"].pop(k))
     monkeypatch.setattr(m.rumps, "alert", lambda *args, **kwargs: 1)
-    app.remove(key(1))()  # asks first: it has a Copilot review
+    app.remove(key(1))()  # asks first: it has a Cursor review
     assert app.remove(key(2)) is None
     assert key(1) not in app.state["reviews"]
     assert groups(app) == {"to review": [3], "reviewed": [], "ignored": [], "approved": []}

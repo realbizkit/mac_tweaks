@@ -1,11 +1,11 @@
-"""Settings → Automation: Explain comments automatically and Re-check with Copilot automatically, which run the loop
+"""Settings → Automation: Explain comments automatically and Re-check with Cursor automatically, which run the loop
 that settles each comment by themselves, and the row's button that follows it."""
 import json
 import os
 
 import pytest
 
-import copilot_review
+import cursor_review
 import explainer
 import flow
 import pr_reviewer as m
@@ -29,7 +29,7 @@ class FakeProc:
 
 @pytest.fixture
 def review(app, monkeypatch):
-    """A finished review of acme/web#1 with two comments, nothing explained yet; the explainer, Copilot and the checkout
+    """A finished review of acme/web#1 with two comments, nothing explained yet; the explainer, Cursor and the checkout
     stubbed. Returns what was started: [("explain" or "recheck", comment id)]."""
     load(app, make_pr(1, ready_h=5))
     app.state["reviews"][key(1)] = {"status": "done", "session": "s", "head": "abc", "started": NOW, "comments": 2,
@@ -51,10 +51,10 @@ def review(app, monkeypatch):
         return FakeProc()
 
     monkeypatch.setattr(explainer, "start", start)
-    monkeypatch.setattr(copilot_review, "start_recheck", start_recheck)
-    monkeypatch.setattr(copilot_review, "credits", lambda files, session: {
+    monkeypatch.setattr(cursor_review, "start_recheck", start_recheck)
+    monkeypatch.setattr(cursor_review, "credits", lambda files, session: {
         "total": 2.5, "agents": [("Verification", 2.5)], "tokens": 900, "models": [("gpt-5.5", 2.5)]})
-    monkeypatch.setattr(copilot_review, "credits_so_far", lambda session: None)
+    monkeypatch.setattr(cursor_review, "credits_so_far", lambda session: None)
     return started
 
 
@@ -77,8 +77,8 @@ def explained(app, verdict, cid="0"):
 
 
 def rechecked(app, verdict, cid="0"):
-    """Copilot's re-check of the comment ends, with this verdict."""
-    write(os.path.join(copilot_review.recheck_dir(m.review_dir(key(1)), cid), "verdict.json"), verdict)
+    """Cursor's re-check of the comment ends, with this verdict."""
+    write(os.path.join(cursor_review.recheck_dir(m.review_dir(key(1)), cid), "verdict.json"), verdict)
     app.recheck_procs[(key(1), cid)].code = 0
     app._check_rechecks()
 
@@ -88,7 +88,7 @@ def button(app):
 
 
 def trail(app, cid=0):
-    comment = next(c for c in copilot_review.read_result(m.review_dir(key(1)))["comments"] if c["id"] == cid)
+    comment = next(c for c in cursor_review.read_result(m.review_dir(key(1)))["comments"] if c["id"] == cid)
     return [label for label, _ in flow.trail(app.explanation(key(1), "s", comment))]
 
 
@@ -111,8 +111,8 @@ def test_a_review_that_ends_is_explained(app, review, monkeypatch):
     job = app.state["reviews"][key(1)]
     job.update(status="running", pid=1)
     del job["explains"]
-    monkeypatch.setattr(copilot_review, "alive", lambda pid: False)
-    monkeypatch.setattr(copilot_review, "remove_checkout", lambda workdir: None)
+    monkeypatch.setattr(cursor_review, "alive", lambda pid: False)
+    monkeypatch.setattr(cursor_review, "remove_checkout", lambda workdir: None)
     app._check_reviews()
     assert review == [("explain", "0"), ("explain", "1")]
 
@@ -129,7 +129,7 @@ def test_explain_alone_doesnt_recheck(app, review):
 def test_recheck_alone_waits_for_my_explanation(app, review):
     turn_on(app, recheck=True)
     assert review == []
-    app.explain(key(1), "s", copilot_review.read_result(m.review_dir(key(1)))["comments"][0])
+    app.explain(key(1), "s", cursor_review.read_result(m.review_dir(key(1)))["comments"][0])
     explained(app, "partly correct")
     assert review[-1] == ("recheck", "0")
     assert button(app) == "Re-checking…"
@@ -144,7 +144,7 @@ def test_both_go_on_until_they_agree(app, review):
     explained(app, "incorrect")
     assert button(app) == "Re-checking…"
     rechecked(app, KEPT)
-    assert review[-1] == ("explain", "0")  # the explainer answers Copilot's reason
+    assert review[-1] == ("explain", "0")  # the explainer answers Cursor's reason
     assert button(app) == "Explaining (2)…"
     explained(app, "partly correct")
     assert button(app) == "Re-checking (2)…"
@@ -152,8 +152,8 @@ def test_both_go_on_until_they_agree(app, review):
                     "title": "Guard untested", "body": "The guard on `a.ts:1` has no test."})
     assert button(app) == "Explaining (3)…"  # the new text
     explained(app, "correct")
-    assert trail(app) == ["Copilot", "Explainer: incorrect", "Copilot kept it", "Explainer: partly correct",
-                          "Copilot corrected it", "Explainer agrees"]
+    assert trail(app) == ["Cursor", "Explainer: incorrect", "Cursor kept it", "Explainer: partly correct",
+                          "Cursor corrected it", "Explainer agrees"]
     assert button(app) == "Ready to comment"
     assert review == [("explain", "0"), ("explain", "1"), ("recheck", "0"), ("explain", "0"), ("recheck", "0"),
                       ("explain", "0")]
@@ -177,14 +177,14 @@ def test_the_rechecks_stop_after_some_rounds(app, review):
         rechecked(app, KEPT)
     explained(app, "partly correct")  # the explainer answers the last round, then it's my turn
     assert sum(1 for kind, _ in review if kind == "recheck") == flow.AUTO_ROUNDS
-    comment = copilot_review.read_result(m.review_dir(key(1)))["comments"][0]
+    comment = cursor_review.read_result(m.review_dir(key(1)))["comments"][0]
     st = flow.state(app.explanation(key(1), "s", comment))
-    assert (st["kind"], st["title"]) == ("you", f"Re-check with Copilot (round {flow.AUTO_ROUNDS + 1})")
+    assert (st["kind"], st["title"]) == ("you", f"Re-check with Cursor (round {flow.AUTO_ROUNDS + 1})")
 
 
 def test_a_failure_isnt_tried_again(app, review):
     turn_on(app, explain=True, recheck=True)
-    app._explain_failed(key(1), "s", "0", "Copilot CLI not found")
+    app._explain_failed(key(1), "s", "0", "Cursor CLI not found")
     explained(app, "incorrect", "1")
     app._recheck_failed(key(1), "s", "1", "Couldn't check out the PR's code")
     review.clear()
@@ -205,7 +205,7 @@ def test_an_edit_is_explained(app, review):
     explained(app, "correct")
     explained(app, "correct", "1")
     review.clear()
-    result = copilot_review.read_result(m.review_dir(key(1)))
+    result = cursor_review.read_result(m.review_dir(key(1)))
     result["comments"][0].update(body="Use `??` here.", edited=True)
     app._save_edits(key(1), "s", result)
     assert review == [("explain", "0")]
@@ -225,7 +225,7 @@ def test_a_step_that_ends_right_after_the_app_starts_goes_on(app, review):
     """E.g. Explain all, clicked in the first minutes: the re-checks follow the explanations right away."""
     app.started_at = NOW - 60
     app.config["automation"].update(recheck=True)
-    app.explain(key(1), "s", copilot_review.read_result(m.review_dir(key(1)))["comments"][0])
+    app.explain(key(1), "s", cursor_review.read_result(m.review_dir(key(1)))["comments"][0])
     explained(app, "partly correct")
     assert review[-1] == ("recheck", "0")
 
@@ -260,7 +260,7 @@ def test_an_automatic_push_waits_until_they_agree(app, review, acted):
     explained(app, "correct", "1")
     explained(app, "incorrect")
     app._automate()
-    assert acted == []  # Copilot re-checks it
+    assert acted == []  # Cursor re-checks it
     rechecked(app, {"verdict": "corrected", "reason": "Only the guard is untested.", "severity": "nit",
                     "title": "Guard untested", "body": "The guard on `a.ts:1` has no test."})
     app._automate()
@@ -326,7 +326,7 @@ def test_a_banner_once_claude_agrees_with_every_comment(app, review, notes):
     assert READY not in notes  # the other comment is still being explained
     explained(app, "correct", "1")
     assert notes.count(READY) == 1
-    result = copilot_review.read_result(m.review_dir(key(1)))
+    result = cursor_review.read_result(m.review_dir(key(1)))
     result["comments"][0].update(body="Use `??` here.", edited=True)
     app._save_edits(key(1), "s", result)
     explained(app, "correct")
@@ -352,7 +352,7 @@ def test_no_banner_while_a_comment_is_left_to_me(app, review, notes):
 
 
 def test_no_banner_without_explain_automatically(app, review, notes):
-    for comment in copilot_review.read_result(m.review_dir(key(1)))["comments"]:
+    for comment in cursor_review.read_result(m.review_dir(key(1)))["comments"]:
         app.explain(key(1), "s", comment)
     explained(app, "correct")
     explained(app, "correct", "1")
@@ -383,7 +383,7 @@ def test_all_dropped_is_ready_to_approve(app, review, notes, monkeypatch):
     for cid in ("0", "1"):
         explained(app, "incorrect", cid)
         rechecked(app, DROPPED, cid)
-    assert sent[-1] == (NOTHING_LEFT, "Copilot dropped every comment: ready to approve")
+    assert sent[-1] == (NOTHING_LEFT, "Cursor dropped every comment: ready to approve")
 
 
 def test_all_dropped_with_my_earlier_comments_unfixed(app, review, notes, monkeypatch):
@@ -394,7 +394,7 @@ def test_all_dropped_with_my_earlier_comments_unfixed(app, review, notes, monkey
     for cid in ("0", "1"):
         explained(app, "incorrect", cid)
         rechecked(app, DROPPED, cid)
-    assert sent[-1] == (NOTHING_LEFT, "Copilot dropped every comment, but 2 of your earlier comments aren't fixed")
+    assert sent[-1] == (NOTHING_LEFT, "Cursor dropped every comment, but 2 of your earlier comments aren't fixed")
 
 
 def test_no_banner_when_all_dropped_gets_approved_automatically(app, review, notes, acted):

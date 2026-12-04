@@ -1,12 +1,12 @@
-"""Reading Copilot's result and credits, and what gets posted to GitHub."""
+"""Reading Cursor's result and credits, and what gets posted to GitHub."""
 import http.client
 import json
 import subprocess
-import sys
+import time
 
 import pytest
 
-import copilot_review as cr
+import cursor_review as cr
 
 DIFF = """diff --git a/src/a.ts b/src/a.ts
 --- a/src/a.ts
@@ -75,7 +75,7 @@ def test_read_result_validates_and_orders_by_level(tmp_path):
 
 
 def test_edits_are_kept_in_the_result(tmp_path):
-    (tmp_path / "result.json").write_text(json.dumps({"summary": "S", "comments": [comment(body="Copilot's.")]}))
+    (tmp_path / "result.json").write_text(json.dumps({"summary": "S", "comments": [comment(body="Cursor's.")]}))
     result = cr.read_result(str(tmp_path))
     assert not result["summary_edited"] and not result["comments"][0]["edited"]
     result["comments"][0].update(severity="NITPICK", title="Mine", body="My words.", edited=True)
@@ -115,40 +115,51 @@ def test_read_result_keeps_the_verification(tmp_path):
     assert cr.read_result(str(tmp_path)) == result
 
 
+NEW_SESSION = cr.new_session  # the real one: conftest stubs it for the other tests
+
+
+def stream(*events):
+    return "".join(json.dumps(e) + "\n" for e in events)
+
+
+def said(text):
+    return {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+
+
 def test_read_result_explains_a_missing_result(tmp_path):
-    (tmp_path / "copilot.log").write_text(
-        json.dumps({"type": "assistant.message", "data": {"content": "The sandbox blocked me."}}) + "\n")
+    (tmp_path / "cursor.log").write_text(stream(said("The sandbox blocked me.")))
     with pytest.raises(RuntimeError, match="The sandbox blocked me"):
         cr.read_result(str(tmp_path))
 
 
-def test_a_missing_result_shows_why_the_session_stopped_not_a_subagents_report(tmp_path):
-    events = [
-        {"type": "assistant.message", "data": {"content": "Waiting for the four reviewers to finish."}},
-        {"type": "assistant.message", "agentId": "a1",
-         "data": {"content": '```json\n{"findings": []}\n```', "parentToolCallId": "toolu_1"}},
-        {"type": "session.error", "data": {"errorType": "session_limits", "errorCode": "ai_credit_soft_cap_exhausted",
-                                           "message": "Session limit reached (95.89/60 AI credits used)."}},
-    ]
-    (tmp_path / "copilot.log").write_text("".join(json.dumps(e) + "\n" for e in events))
+def test_a_missing_result_shows_why_the_run_stopped(tmp_path):
+    events = [said("Waiting for the four reviewers to finish."),
+              {"type": "result", "subtype": "error", "is_error": True, "result": "The model provider is unavailable."}]
+    (tmp_path / "cursor.log").write_text(stream(*events))
     with pytest.raises(RuntimeError) as e:
         cr.read_result(str(tmp_path))
-    assert str(e.value).startswith("Copilot stopped before writing a result: Session limit reached (95.89/60")
-    assert "findings" not in str(e.value) and "copilot_max_ai_credits" in str(e.value)
-    (tmp_path / "copilot.log").write_text("".join(json.dumps(e) + "\n" for e in events[:2]))
+    assert str(e.value).startswith("Cursor stopped before writing a result: The model provider is unavailable.")
+    (tmp_path / "cursor.log").write_text(stream(*events[:1]))
     with pytest.raises(RuntimeError, match="It said: Waiting for the four reviewers"):
         cr.read_result(str(tmp_path))
 
 
-def test_a_missing_result_shows_the_error_copilot_printed_before_its_session_started(tmp_path):
-    (tmp_path / "copilot.log").write_text(
-        json.dumps({"type": "session.mcp_server_status_changed", "data": {"status": "pending"}}) + "\n"
-        "Error: Failed to load models\n\nError: Model catalog request timed out after 30000ms\n\n"
-        "Copilot could not retrieve the list of available models.\n\nTo resolve this, try the following:\n")
+def test_a_missing_result_shows_the_error_cursor_printed_before_its_stream_started(tmp_path):
+    (tmp_path / "cursor.log").write_text("\x1b[31mNot logged in. Run `cursor-agent login`.\x1b[0m\n")
     with pytest.raises(RuntimeError) as e:
         cr.read_result(str(tmp_path))
-    assert str(e.value).startswith("Copilot stopped before writing a result: "
-                                   "Failed to load models: Model catalog request timed out after 30000ms\n\nLog: ")
+    assert str(e.value).startswith("Cursor stopped before writing a result: Not logged in. Run `cursor-agent login`.")
+
+
+def test_the_final_message_is_the_results_and_the_model_the_one_it_ran_on(tmp_path):
+    (tmp_path / "cursor.log").write_text(stream(
+        {"type": "system", "subtype": "init", "model": "Claude Opus 5"}, said("Let me look."), said("The answer."),
+        {"type": "result", "subtype": "success", "is_error": False, "result": "The answer."}))
+    assert cr.final_message(str(tmp_path)) == ("The answer.", "Claude Opus 5")
+    (tmp_path / "cursor.log").write_text(stream(said("Only this.")))  # killed before its result
+    assert cr.final_message(str(tmp_path)) == ("Only this.", None)
+    (tmp_path / "cursor.log").write_text("")
+    assert cr.final_message(str(tmp_path)) is None
 
 
 def test_duplicates_are_recognised():
@@ -189,136 +200,106 @@ def test_approve_at_a_commit_or_the_latest(monkeypatch):
     assert sent == [{"event": "APPROVE", "commit_id": "sha"}, {"event": "APPROVE"}]
 
 
-def write_events(directory, session, events):
-    (directory / session).mkdir(parents=True)
-    (directory / session / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\nnot json\n")
+def test_a_runs_tokens_come_from_its_result_else_from_its_model_calls(tmp_path):
+    usage = {"inputTokens": 100, "outputTokens": 20, "cacheReadTokens": 3000, "cacheWriteTokens": 40}
+    (tmp_path / "cursor.log").write_text(stream({"type": "usage", "subtype": "model_call", "usage": usage},
+                                                {"type": "result", "subtype": "success", "usage": usage}))
+    assert cr.run_tokens(str(tmp_path)) == 3160
+    (tmp_path / "cursor.log").write_text(stream({"type": "usage", "subtype": "model_call", "usage": usage},
+                                                {"type": "usage", "subtype": "model_call", "usage": usage}))
+    assert cr.run_tokens(str(tmp_path)) == 6320  # killed before its result
+    assert cr.run_tokens(str(tmp_path / "missing")) == 0
 
 
-def test_credits_per_agent(tmp_path, monkeypatch):
-    monkeypatch.setattr(cr, "SESSION_STATE", str(tmp_path))
-    write_events(tmp_path, "s1", [
-        {"type": "session.usage_checkpoint", "data": {"totalNanoAiu": 9e9}},
-        {"type": "session.shutdown", "data": {
-            "totalNanoAiu": 30e9,
-            "modelMetrics": {
-                "claude-sonnet-5.5": {"usage": {"inputTokens": 1000, "outputTokens": 50}, "totalNanoAiu": 18e9},
-                "claude-haiku-5.5": {"usage": {"inputTokens": 0, "outputTokens": 0}, "totalNanoAiu": 12e9},
-            },
-            "agentMetrics": {
-                "main": {"totalNanoAiu": 6e9},
-                "a": {"agentName": "prr-code", "totalNanoAiu": 12e9},
-                "b": {"agentName": "prr-docs", "totalNanoAiu": 5e9},
-                "c": {"agentName": "prr-docs", "totalNanoAiu": 7e9},  # the same subagent twice: added up
-            }}},
-    ])
-    credits = cr.credits(str(tmp_path), "s1")
-    assert credits["total"] == 30
-    assert credits["agents"] == [("Orchestrator", 6), ("Docs alignment", 12), ("Technical correctness", 12)]
-    assert credits["tokens"] == 1050
-    assert credits["models"] == [("claude-sonnet-5.5", 18), ("claude-haiku-5.5", 12)]  # the most credits first
-    assert cr.credits_so_far("s1") == 9
+def test_a_run_that_ended_is_pending_until_the_usage_events_show_its_cost(tmp_path):
+    (tmp_path / "cursor.log").write_text(stream(
+        {"type": "result", "subtype": "success", "usage": {"inputTokens": 10, "outputTokens": 5}}))
+    cr.usage.start("chat1")
+    done = cr.credits(str(tmp_path), "chat1")
+    assert done == {"total": 0.0, "agents": [], "tokens": 15, "models": [], "pending": True}
+    assert cr.credits_so_far("chat1") is None
+    cr.usage._update("chat1", lambda e: e.update(cents=250.0, models={"composer-2.5": 250.0}, settled=True))
+    done = cr.credits(str(tmp_path), "chat1")  # asked again, e.g. by a window opening
+    assert done["total"] == 2.5 and done["models"] == [("composer-2.5", 2.5)] and not done["pending"]
+    assert cr.credits_so_far("chat1") == 2.5 and cr.credits_so_far("unknown") is None
 
 
-def test_credits_without_a_final_summary(tmp_path, monkeypatch):
-    """A stopped review: only its last checkpoint."""
-    monkeypatch.setattr(cr, "SESSION_STATE", str(tmp_path))
-    write_events(tmp_path, "s2", [{"type": "session.usage_checkpoint", "data": {"totalNanoAiu": 4.5e9}}])
-    assert cr.credits(str(tmp_path), "s2") == {"total": 4.5, "agents": [], "tokens": 0, "models": []}
-    assert cr.credits_so_far("missing") is None
+def test_the_transcript_has_what_cursor_said_and_the_tools_it_called(tmp_path):
+    (tmp_path / "cursor.log").write_text(stream(
+        {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "Review it."}]}},
+        said("Reading the diff."),
+        {"type": "tool_call", "subtype": "started", "tool_call": {"shellToolCall": {"args": {"command": "git diff"}}}},
+        {"type": "tool_call", "subtype": "completed", "tool_call": {"shellToolCall": {"args": {"command": "git diff"}}}},
+        {"type": "result", "subtype": "success", "result": "Done."}))
+    cr.write_transcript(str(tmp_path))
+    text = (tmp_path / "session.md").read_text()
+    assert "## Prompt\n\nReview it." in text and "## Cursor\n\nReading the diff." in text
+    assert text.count("- shell: git diff") == 1  # when it started, not again when it ended
 
 
-HELP_CONFIG = """\
-  `logLevel`: log level for CLI; defaults to "default".
-
-  `model`: AI model to use for Copilot CLI; can be changed with /model command or --model flag option.
-    - "claude-sonnet-5.5"
-    - "gpt-6.1-sol"
-    - "kimi-k3"
-
-  `contextTier`: context window tier for tiered-pricing models (e.g., "default" or "long_context").
-    - Can also be set with --context flag (overrides persisted setting)
-"""
+def test_models_are_read_from_cursor_agents_list():
+    listing = ("\x1b[2mAvailable models\x1b[0m\n\nauto - Auto\n\x1b[32mcomposer-2.5\x1b[0m - Composer 2.5 (current, default)\n"
+               "claude-opus-5 - Claude Opus 5\n\nTip: use --model <id> to switch.\n")
+    assert cr.parse_models(listing) == ["auto", "composer-2.5", "claude-opus-5"]
+    assert cr.parse_models("No models available for this account.") == []
 
 
-def test_models_are_read_from_the_config_help():
-    assert cr.parse_models(HELP_CONFIG) == ["claude-sonnet-5.5", "gpt-6.1-sol", "kimi-k3"]
-    assert cr.parse_models("no models here") == []
+def test_the_models_offered_leave_out_auto_and_none_without_a_sign_in(tmp_path, monkeypatch):
+    cli = tmp_path / "cursor-agent"
+    cli.write_text("#!/bin/sh\necho 'auto - Auto'\necho 'claude-opus-5 - Claude Opus 5'\n")
+    cli.chmod(0o755)
+    monkeypatch.setattr(cr, "find_cli", lambda: str(cli))
+    assert cr.models() == ["claude-opus-5"]
+    cli.write_text("#!/bin/sh\nexit 1\n")
+    assert cr.models() == []
 
 
-FAKE_ACP = """\
-import json, os, sys
-for line in sys.stdin:
-    request = json.loads(line)
-    if request["method"] == "initialize":
-        result = {"protocolVersion": 1}
-    else:
-        os.makedirs(os.path.join(os.environ["STATE"], "1234abcd-0000"), exist_ok=True)  # as Copilot leaves it
-        result = {"sessionId": "1234abcd-0000", "models": {"currentModelId": "claude-sonnet-5.5", "availableModels": [
-            {"modelId": "auto", "name": "Auto"},
-            {"modelId": "claude-sonnet-5.5", "_meta": {"copilotEnablement": "enabled"}},
-            {"modelId": "gpt-6.2-sol", "_meta": {"copilotEnablement": "enabled"}},
-            {"modelId": "claude-fable-5.2", "_meta": {"copilotEnablement": "disabled"}},
-            {"modelId": "kimi-k3"}, "not a model"]}}
-    print(json.dumps({"note": "a notification first"}))
-    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
-"""
-
-
-def test_only_the_models_my_license_allows_are_offered(tmp_path, monkeypatch):
-    """As Copilot's /model picker lists them: from a session it opens over ACP, with no prompt."""
-    copilot = tmp_path / "copilot"
-    copilot.write_text(f"#!{sys.executable}\n" + FAKE_ACP)
-    copilot.chmod(0o755)
-    state = tmp_path / "session-state"
-    state.mkdir()
-    (state / "other-session").mkdir()  # someone's real session
-    monkeypatch.setenv("STATE", str(state))
-    monkeypatch.setattr(cr, "SESSION_STATE", str(state))
-    monkeypatch.setattr(cr, "find_copilot", lambda: str(copilot))
-    monkeypatch.setattr(cr, "known_models", lambda: ["every", "model"])
-    assert cr.models() == ["claude-sonnet-5.5", "gpt-6.2-sol", "kimi-k3"]
-    assert sorted(p.name for p in state.iterdir()) == ["other-session"]  # the empty session it left is gone
-
-
-def test_without_acp_every_known_model_is_offered(tmp_path, monkeypatch):
-    copilot = tmp_path / "copilot"
-    copilot.write_text("#!/bin/sh\nexit 1\n")  # an older Copilot CLI, or not signed in
-    copilot.chmod(0o755)
-    monkeypatch.setattr(cr, "find_copilot", lambda: str(copilot))
-    monkeypatch.setattr(cr, "known_models", lambda: ["claude-sonnet-5.5", "claude-fable-5.2"])
-    assert cr.available_models(timeout=5) == []
-    assert cr.models() == ["claude-sonnet-5.5", "claude-fable-5.2"]
-
-
-def test_a_session_with_events_is_never_removed(tmp_path, monkeypatch):
-    monkeypatch.setattr(cr, "SESSION_STATE", str(tmp_path))
-    (tmp_path / "1234abcd-0000").mkdir()
-    (tmp_path / "1234abcd-0000" / "events.jsonl").write_text("{}\n")
-    cr.remove_empty_session("1234abcd-0000")
-    cr.remove_empty_session("../1234abcd-0000")
-    assert (tmp_path / "1234abcd-0000" / "events.jsonl").exists()
-
-
-def test_default_model_is_copilots_own_setting(tmp_path, monkeypatch):
-    settings = tmp_path / "settings.json"
-    monkeypatch.setattr(cr, "COPILOT_SETTINGS", str(settings))
-    assert cr.default_model() is None  # no settings file
-    settings.write_text('{"model": "claude-sonnet-5.5", "contextTier": "long_context"}')
-    assert cr.default_model() == "claude-sonnet-5.5"
-    settings.write_text("// not JSON")
+def test_default_model_is_the_one_in_cursors_config(tmp_path, monkeypatch):
+    config = tmp_path / "cli-config.json"
+    monkeypatch.setattr(cr, "CLI_CONFIG", str(config))
+    assert cr.default_model() is None  # no config
+    config.write_text('{"model": {"modelId": "composer-2.5", "displayName": "Composer"}}')
+    assert cr.default_model() == "composer-2.5"
+    config.write_text('{"model": "claude-opus-5"}')
+    assert cr.default_model() == "claude-opus-5"
+    config.write_text("// not JSON")
     assert cr.default_model() is None
 
 
-def test_start_passes_the_model_effort_and_context(tmp_path, monkeypatch):
+def test_a_new_session_is_the_chat_cursor_creates(tmp_path, monkeypatch):
+    monkeypatch.setattr(cr, "new_session", NEW_SESSION)  # conftest stubs it
+    cli = tmp_path / "cursor-agent"
+    cli.write_text("#!/bin/sh\necho 'created 0a1b2c3d-1111-2222-3333-444455556666'\n")
+    cli.chmod(0o755)
+    monkeypatch.setattr(cr, "find_cli", lambda: str(cli))
+    assert cr.new_session() == "0a1b2c3d-1111-2222-3333-444455556666"
+    cli.write_text("#!/bin/sh\necho 'Not logged in' >&2\nexit 1\n")
+    with pytest.raises(RuntimeError, match="(?s)start a chat: Not logged in.*cursor-agent login"):
+        cr.new_session()
+
+
+def test_the_email_is_the_first_address_in_about(tmp_path, monkeypatch):
+    cli = tmp_path / "cursor-agent"
+    cli.write_text('#!/bin/sh\necho \'{"version": "1", "account": {"email": "me@acme.com"}}\'\n')
+    cli.chmod(0o755)
+    monkeypatch.setattr(cr, "find_cli", lambda: str(cli))
+    assert cr.email() == "me@acme.com"
+
+
+def test_start_passes_the_model_and_continues_the_chat(tmp_path, monkeypatch):
     runs = []
-    monkeypatch.setattr(cr, "find_copilot", lambda: "copilot")
+    monkeypatch.setattr(cr, "find_cli", lambda: "cursor-agent")
+    monkeypatch.setattr(cr.subprocess, "run", lambda *a, **kw: None)  # mcp enable
     monkeypatch.setattr(cr.subprocess, "Popen", lambda cmd, **kw: runs.append(cmd))
-    cr.start("acme/web#1", str(tmp_path), "s", "main", model="claude-opus-5.5", effort="high", context="default")
-    cr.start("acme/web#1", str(tmp_path), "s", "main")
-    flags = [[a for a in cmd if a in ("--model", "--reasoning-effort", "--context")] for cmd in runs]
-    assert flags == [["--model", "--reasoning-effort", "--context"], []]
+    cr.start("acme/web#1", str(tmp_path), "chat-1", "main", model="claude-opus-5[effort=high]")
+    cr.start("acme/web#1", str(tmp_path), "chat-2", "main")
+    flags = [[a for a in cmd if a == "--model"] for cmd in runs]
+    assert flags == [["--model"], []]
     cmd = runs[0]
-    assert cmd[cmd.index("--reasoning-effort") + 1] == "high" and cmd[cmd.index("--context") + 1] == "default"
+    assert cmd[cmd.index("--model") + 1] == "claude-opus-5[effort=high]"
+    assert cmd[cmd.index("--resume") + 1] == "chat-1" and cmd[cmd.index("--output-format") + 1] == "stream-json"
+    assert cmd[-1].startswith("You are reviewing the GitHub pull request acme/web#1")  # the prompt is last
+    assert cr.usage.entry("chat-1")["end"] is None  # the ledger knows it began
 
 
 PR = {"title": "Add a cache", "html_url": "https://github.com/acme/web/pull/7", "user": {"login": "Alice"},
@@ -495,8 +476,9 @@ def test_the_prompt_leaves_out_the_subagents_that_are_off():
 def test_each_subagent_has_its_instructions_and_a_label_for_its_comments():
     import pr_reviewer
     for agent in cr.SUBAGENTS:
-        with open(cr.os.path.join(cr.COPILOT_DIR, ".github", "agents", f"{agent}.agent.md")) as f:
-            assert f"\nname: {agent}\n" in f.read()
+        with open(cr.os.path.join(cr.AGENTS_DIR, f"{agent}.md")) as f:
+            text = f.read()
+        assert f"\nname: {agent}\n" in text and "\nmodel: inherit\n" in text
     assert {f"prr-{source}" for source in pr_reviewer.ReviewWindow.SOURCES} == set(cr.FINDERS)
     assert {f"prr-{source}" for source in pr_reviewer.agent_colors({})} == set(cr.FINDERS)
     assert set(pr_reviewer.ReviewWindow.FOLLOWUPS) == set(cr.FOLLOWUP_VERDICTS) - {"no-request"} | {None}
@@ -606,3 +588,36 @@ def test_code_excerpts_reads_lines_outside_the_diff_from_the_clone(tmp_path):
     assert code[("src/a.ts", 11)][2] == ("+", 11, "new1")  # from the diff
     assert code[("src/a.ts", 25)] == [(" ", n, f"line {n}") for n in range(21, 29)]  # from the file at head
     assert set(code) == {("src/a.ts", 11), ("src/a.ts", 25)}
+
+
+FAKE_CURSOR = """\
+#!/bin/sh
+if [ "$1" = "mcp" ]; then exit 0; fi
+echo '{"type":"system","subtype":"init","model":"Composer 2.5","session_id":"chat-9"}'
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Reading the diff."}]}}'
+echo '{"type":"tool_call","subtype":"started","tool_call":{"shellToolCall":{"args":{"command":"git diff"}}}}'
+echo '{"summary": "Fine.", "comments": []}' > result.json
+echo '{"type":"result","subtype":"success","is_error":false,"result":"Done.","usage":{"inputTokens":10,"outputTokens":5,"cacheReadTokens":100,"cacheWriteTokens":0}}'
+"""
+
+
+def test_a_run_of_a_stand_in_cursor_from_launch_to_its_cost(tmp_path, monkeypatch):
+    """Everything but Cursor itself: the process the app starts, its log, its result, its tokens and its cost."""
+    cli = tmp_path / "cursor-agent"
+    cli.write_text(FAKE_CURSOR)
+    cli.chmod(0o755)
+    monkeypatch.setattr(cr, "find_cli", lambda: str(cli))
+    workdir = tmp_path / "review"
+    workdir.mkdir()
+    proc = cr.start("acme/web#1", str(workdir), "chat-9", "origin/main")
+    assert proc.wait(timeout=30) == 0
+    assert cr.read_result(str(workdir))["summary"] == "Fine."
+    assert cr.final_message(str(workdir)) == ("Done.", "Composer 2.5")
+    assert cr.usage.pending() == []  # it hasn't been told it ended yet
+    done = cr.credits(str(workdir), "chat-9")
+    assert done["tokens"] == 115 and done["pending"] and cr.usage.pending() == ["chat-9"]
+    assert "- shell: git diff" in (workdir / "session.md").read_text()
+    cr.usage.sync("key", "me@acme.com", fetch=lambda *a: [
+        {"conversationId": "chat-9", "chargedCents": 42.0, "model": "composer-2.5",
+         "timestamp": str(int(time.time() * 1000))}])
+    assert cr.credits(str(workdir), "chat-9")["total"] == 0.42

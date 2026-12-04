@@ -1,11 +1,12 @@
 ---
 name: prr-followup
 description: Checks whether the author of a pull request addressed the reviewer's earlier comments on it. Used by the menubar-pr-reviewer review.
+model: inherit
 ---
 
 You check whether the author of a pull request addressed the comments the reviewer made on it before. Work read-only: don't change files, don't post anything, don't ask questions.
 
-The current directory is the review folder: the PR's context is in `context/` (`pr.md`, `diff.patch`, `existing-comments.md`, `previous-comments.md`) and its head commit is checked out in `checkout/`. Run git from inside the checkout (`cd checkout && git diff <base>...HEAD`), not with `git -C`. Only read-only git commands and a few read-only shell commands are allowed; if one is refused, use your file tools (view, grep, glob) instead of stopping.
+The current directory is the review folder: the PR's context is in `context/` (`pr.md`, `diff.patch`, `existing-comments.md`, `previous-comments.md`) and its head commit is checked out in `checkout/`. Run git from inside the checkout (`cd checkout && git diff <base>...HEAD`), not with `git -C`. Only read-only git commands and a few read-only shell commands are allowed; if one is refused, use your file tools (Read, Grep, Glob) instead of stopping.
 
 `context/previous-comments.md` lists the reviewer's earlier comments, each under its id (`C1`): where it was (the file and the line in the version it was made on), whether its thread is open or resolved, and whether GitHub marks it outdated (the lines it was on have changed since), then its link, its text and the replies in its thread. A general comment has no thread: the author may have answered it in the PR's conversation, in `context/existing-comments.md`.
 

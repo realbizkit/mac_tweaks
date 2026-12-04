@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-import copilot_review
+import cursor_review
 import history
 import past_reviews
 import pr_reviewer as m
@@ -164,7 +164,7 @@ def test_more_threads_than_fetched_dont_say_comments_resolved():
 def test_a_config_that_cant_be_read_at_start_isnt_saved_over(tmp_path, monkeypatch, notes):
     path = tmp_path / "config.json"
     monkeypatch.setattr(m, "CONFIG_PATH", str(path))
-    broken = '{"repos": [{"owner": "acme", "repo": "web", "admins": "al"}], "monthly_budget": 50}'
+    broken = '{"repos": [{"owner": "acme", "repo": "web", "admins": "al"}], "monthly_budget_usd": 50}'
     path.write_text(broken)
     alerts = []
     monkeypatch.setattr(m.rumps, "alert", lambda *a, **kw: alerts.append(a[0]))
@@ -196,7 +196,7 @@ def test_a_config_gone_for_a_moment_keeps_what_the_app_has(app):
 
 
 @pytest.mark.parametrize("name, value", [("poll_minutes", "NaN"), ("poll_minutes", "Infinity"),
-                                         ("monthly_budget", "Infinity"), ("monthly_budget", "NaN")])
+                                         ("monthly_budget_usd", "Infinity"), ("monthly_budget_usd", "NaN")])
 def test_nan_and_infinity_arent_numbers_here(tmp_path, monkeypatch, name, value):
     path = tmp_path / "config.json"
     monkeypatch.setattr(m, "CONFIG_PATH", str(path))
@@ -206,28 +206,13 @@ def test_nan_and_infinity_arent_numbers_here(tmp_path, monkeypatch, name, value)
     assert config["automation"]["wait_minutes"] == m.AUTOMATION_DEFAULTS["wait_minutes"]
 
 
-@pytest.mark.parametrize("value, cap", [("50", 50), ("30", 30), ("10", 30), ('"abc"', None), ("true", None),
-                                        ("NaN", None), ("null", None)])
-def test_a_hand_edited_credit_cap_per_review_is_checked(tmp_path, monkeypatch, value, cap):
-    """Copilot refuses a cap below 30, which would fail every review: a lower one caps at 30, and one that isn't a
-    number is a broken config, which the status line names, rather than no cap at all."""
-    path = tmp_path / "config.json"
-    monkeypatch.setattr(m, "CONFIG_PATH", str(path))
-    path.write_text(f'{{"repos": [], "copilot_max_ai_credits": {value}}}')
-    if cap is None:
-        with pytest.raises(ValueError, match="copilot_max_ai_credits"):
-            m.load_config()
-    else:
-        assert m.load_config()["copilot_max_ai_credits"] == cap
-
-
 def test_the_cli_takes_the_budget_as_settings_does(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "CONFIG_PATH", str(tmp_path / "config.json"))
     m.save_config({"repos": []})
     with pytest.raises(SystemExit):
         m.cli(["budget", "inf"])
     m.cli(["budget", "500"])
-    assert m.load_config()["monthly_budget"] == 500
+    assert m.load_config()["monthly_budget_usd"] == 500
 
 
 def test_turning_on_auto_approve_survives_a_reload_during_its_alert(app, monkeypatch):
@@ -278,7 +263,7 @@ def test_a_run_whose_pid_is_someone_elses_after_a_restart_isnt_trusted(app, monk
                                      "explains": {"0": {"status": "running", "pid": 4343}},
                                      "rechecks": {"1": {"status": "preparing", "session": "r1"}}}
     app._save_state()
-    monkeypatch.setattr(m.copilot_review, "started_as", lambda pid, marker: False)
+    monkeypatch.setattr(m.cursor_review, "started_as", lambda pid, marker: False)
     again = m.PRReviewerApp()
     job = again.state["reviews"][key(1)]
     assert job["pid"] is None and job["explains"]["0"]["pid"] is None
@@ -307,12 +292,12 @@ def test_a_review_that_cant_open_says_githubs_reason(app, monkeypatch):
     finished(app, comments=1)
     alerts = []
     monkeypatch.setattr(m.rumps, "alert", lambda title, message=None, **kw: alerts.append(message))
-    monkeypatch.setattr(m.copilot_review, "read_result", lambda d: {"comments": [], "summary": ""})
+    monkeypatch.setattr(m.cursor_review, "read_result", lambda d: {"comments": [], "summary": ""})
 
     def rate_limited(*args, **kwargs):
         raise urllib.error.HTTPError("u", 403, "Forbidden", {}, io.BytesIO(b'{"message": "API rate limit exceeded"}'))
 
-    monkeypatch.setattr(m.copilot_review, "to_push", rate_limited)
+    monkeypatch.setattr(m.cursor_review, "to_push", rate_limited)
     app._open_review(key(1))
     assert alerts == ["HTTP 403 API rate limit exceeded"]
 
@@ -365,8 +350,8 @@ class Window:
 def test_no_automatic_push_over_what_i_unticked_or_am_editing(app, monkeypatch):
     finished(app, comments=2)
     pushed = []
-    monkeypatch.setattr(m.copilot_review, "read_result", lambda d: {"comments": [], "summary": ""})
-    monkeypatch.setattr(m.copilot_review, "to_push", lambda *a, **kw: pushed.append(a) or ([], 0, None))
+    monkeypatch.setattr(m.cursor_review, "read_result", lambda d: {"comments": [], "summary": ""})
+    monkeypatch.setattr(m.cursor_review, "to_push", lambda *a, **kw: pushed.append(a) or ([], 0, None))
     app.windows[key(1)] = Window([{"id": 0}, {"id": 1}], picked=[True, False])
     app._auto_act(key(1), "push")
     app.windows[key(1)] = Window([{"id": 0}, {"id": 1}], editing={0: {"body": "draft"}})
@@ -377,7 +362,7 @@ def test_no_automatic_push_over_what_i_unticked_or_am_editing(app, monkeypatch):
 def test_what_i_held_back_stays_held_after_a_restart(app, notes, monkeypatch):
     finished(app, comments=2)
     pushed = []
-    monkeypatch.setattr(m.copilot_review, "to_push", lambda *a, **kw: pushed.append(a) or ([], 0, None))
+    monkeypatch.setattr(m.cursor_review, "to_push", lambda *a, **kw: pushed.append(a) or ([], 0, None))
     session = app.state["reviews"][key(1)]["session"]
     app._hold(key(1), session, {"1": False}, True)  # the window reported my untick
     app._save_state()
@@ -419,14 +404,14 @@ def test_the_automatic_loop_leaves_a_comment_being_edited(app, review):  # noqa:
     turn_on(app, explain=True)
     review.clear()
     app.state["reviews"][key(1)]["explains"] = {}
-    comments = copilot_review.read_result(m.review_dir(key(1)))["comments"]
+    comments = cursor_review.read_result(m.review_dir(key(1)))["comments"]
     app.windows[key(1)] = Window(comments, editing={0: {"body": "draft"}})
     app._auto_settle(key(1))
     assert review == [("explain", "1")]
 
 
 def test_in_the_grace_period_only_the_comment_whose_step_ended_goes_on(app, review):  # noqa: F811
-    app.explain(key(1), "s", copilot_review.read_result(m.review_dir(key(1)))["comments"][0])
+    app.explain(key(1), "s", cursor_review.read_result(m.review_dir(key(1)))["comments"][0])
     app.started_at = NOW  # just started
     app.config["automation"]["explain"] = True  # on since before the restart
     assert review == [("explain", "0")]  # the click; comment 1 waits
@@ -435,13 +420,14 @@ def test_in_the_grace_period_only_the_comment_whose_step_ended_goes_on(app, revi
 
 
 def test_a_running_rechecks_credits_count_when_its_review_is_dropped(app, review, monkeypatch):  # noqa: F811
-    app.state["reviews"][key(1)]["rechecks"] = {"0": {"status": "running", "session": "r", "pid": 1,
+    app.state["reviews"][key(1)]["rechecks"] = {"0": {"status": "running", "session": "r", "chat": "chat-r", "pid": 1,
                                                        "model_used": "gpt-5.5"}}
-    monkeypatch.setattr(copilot_review, "credits_so_far", lambda session: 7.5)
-    monkeypatch.setattr(copilot_review, "stop", lambda pid: None)
+    monkeypatch.setattr(cursor_review, "credits", lambda files, chat: {
+        "total": 7.5, "agents": [], "tokens": 10, "models": [("gpt-5.5", 7.5)]})
+    monkeypatch.setattr(cursor_review, "stop", lambda pid: None)
     app._drop_review(key(1))
     recheck = [e for e in history.load(m.history_path()) if e["event"] == "recheck"]
-    assert [(e["status"], e["credits"]) for e in recheck] == [("stopped", 7.5)]
+    assert [(e["status"], e["credits"], e["session"]) for e in recheck] == [("stopped", 7.5, "chat-r")]
 
 
 def test_a_dropped_reviews_folder_is_out_of_the_way_at_once(app, review, monkeypatch):  # noqa: F811
@@ -458,18 +444,17 @@ def test_a_dropped_reviews_folder_is_out_of_the_way_at_once(app, review, monkeyp
     assert not [n for n in os.listdir(os.path.dirname(workdir)) if ".old-" in n]
 
 
-def test_credits_that_cant_be_read_fall_back_to_the_last_checkpoint(monkeypatch):
-    monkeypatch.setattr(copilot_review, "credits", lambda files, session: {}.get("x").get("y"))
-    monkeypatch.setattr(copilot_review, "credits_so_far", lambda session: 3.5)
+def test_a_run_whose_log_cant_be_read_is_pending_with_the_error(monkeypatch):
+    monkeypatch.setattr(cursor_review, "credits", lambda files, chat: {}.get("x").get("y"))
     spent = m.PRReviewerApp._credits("/nowhere", "s")
-    assert spent["total"] == 3.5 and spent["error"]
+    assert spent["total"] == 0.0 and spent["pending"] and spent["error"]
 
 
 def test_an_explanation_whose_log_is_garbled_fails_without_stopping_the_tick(app, review):  # noqa: F811
-    comment = copilot_review.read_result(m.review_dir(key(1)))["comments"][0]
+    comment = cursor_review.read_result(m.review_dir(key(1)))["comments"][0]
     app.explain(key(1), "s", comment)
-    write_explanation(m.review_dir(key(1)), "0", "", events=[[], None, "caf\u00e9", {"type": "assistant.message",
-                                                                                    "data": "not an object"}])
+    write_explanation(m.review_dir(key(1)), "0", "", events=[[], None, "caf\u00e9", {"type": "assistant",
+                                                                                    "message": "not an object"}])
     app.explain_procs[(key(1), "0")].code = 0
     app._check_explains()
     assert app.state["reviews"][key(1)]["explains"]["0"]["status"] == "failed"
@@ -483,12 +468,12 @@ def test_comments_already_on_the_pr_stay_out_once_the_window_closed(app, review)
 
 def test_a_pushed_reply_marks_its_earlier_comment_replied(app, review):  # noqa: F811
     workdir = m.review_dir(key(1))
-    result = copilot_review.read_result(workdir)
+    result = cursor_review.read_result(workdir)
     result["followups"] = [{"id": "C1", "verdict": "not-addressed", "reason": "", "kind": "thread",
                             "url": "https://github.com/c/1", "reopened": False}]
-    copilot_review.save_result(workdir, result)
+    cursor_review.save_result(workdir, result)
     app._reopened_by_push(key(1), {"https://github.com/c/1"})
-    assert copilot_review.read_result(workdir)["followups"][0]["reopened"] is True
+    assert cursor_review.read_result(workdir)["followups"][0]["reopened"] is True
 
 
 def test_discard_confirmed_after_the_review_was_pushed_does_nothing(app, review, monkeypatch):  # noqa: F811
@@ -519,7 +504,7 @@ def event(kind, at, credits, model, **more):
 def test_a_prs_line_counts_its_rechecks_and_each_goes_by_its_own_model():
     events = [event("review", 1, 10, "opus", status="done"), event("recheck", 2, 6, "sonnet", status="done")]
     pr = history.by_pr(events)[0]
-    assert pr["credits"] == 16 and "1 re-check (6.0 AIC)" in history.round_text(pr["rounds"][0])
+    assert pr["credits"] == 16 and "1 re-check ($6.00)" in history.round_text(pr["rounds"][0])
     assert history.spending(history.with_model(events, "opus"))[3][1] == 10
     assert [e["event"] for e in history.with_model(events, "sonnet")] == ["recheck"]
 

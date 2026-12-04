@@ -32,11 +32,11 @@ def github(app, monkeypatch, notes):
     os.makedirs(os.path.join(m.review_dir(key(1)), "context"))
     app.windows[key(1)] = Window()
     calls = {"head": "reviewed", "reviews": [], "alerts": []}
-    monkeypatch.setattr(m.copilot_review, "head_sha", lambda k, token: calls["head"])
-    monkeypatch.setattr(m.copilot_review, "to_push", lambda k, comments, token, summary: (comments, 0, summary))
-    monkeypatch.setattr(m.copilot_review, "push", lambda k, workdir, head, comments, token, summary=None,
+    monkeypatch.setattr(m.cursor_review, "head_sha", lambda k, token: calls["head"])
+    monkeypatch.setattr(m.cursor_review, "to_push", lambda k, comments, token, summary: (comments, 0, summary))
+    monkeypatch.setattr(m.cursor_review, "push", lambda k, workdir, head, comments, token, summary=None,
                         approve=False: calls["reviews"].append(("push", head, len(comments), approve)))
-    monkeypatch.setattr(m.copilot_review, "approve",
+    monkeypatch.setattr(m.cursor_review, "approve",
                         lambda k, head, token: calls["reviews"].append(("approve", head)))
     monkeypatch.setattr(m.rumps, "alert", lambda title, *a, **kw: calls["alerts"].append(title) or 1)
     return calls
@@ -77,10 +77,10 @@ def test_new_commits_and_cancel_push_nothing(app, github, monkeypatch):
 
 def test_the_review_payload_approves(monkeypatch, tmp_path):
     sent = []
-    monkeypatch.setattr(m.copilot_review, "api", lambda method, path, token, body=None: sent.append(body))
+    monkeypatch.setattr(m.cursor_review, "api", lambda method, path, token, body=None: sent.append(body))
     os.makedirs(tmp_path / "context")
     (tmp_path / "context" / "diff.patch").write_text("")
-    m.copilot_review.push(key(1), str(tmp_path), "abc", [], "t", approve=True)
+    m.cursor_review.push(key(1), str(tmp_path), "abc", [], "t", approve=True)
     assert sent == [{"commit_id": "abc", "event": "APPROVE", "comments": []}]
 
 

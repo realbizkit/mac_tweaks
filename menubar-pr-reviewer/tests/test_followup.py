@@ -5,7 +5,7 @@ import os
 import pr_reviewer as m
 from conftest import NOW, key, load, make_pr
 
-cr = m.copilot_review
+cr = m.cursor_review
 
 
 def thread(*comments, resolved=False, outdated=False, path="src/a.ts", line=12):
@@ -167,8 +167,8 @@ def test_verdicts_are_joined_with_my_earlier_comments(tmp_path):
     assert cr.followup_counts(again) == {"not_fixed": 2, "pushed_back": 1, "addressed": 0, "unchecked": 1}
 
 
-def test_a_followup_entry_copilot_dressed_up_doesnt_skip_the_join(tmp_path):
-    """Copilot's result is written from the PR's text: a "kind" or "url" of its own doesn't hide my earlier comments
+def test_a_followup_entry_cursor_dressed_up_doesnt_skip_the_join(tmp_path):
+    """Cursor's result is written from the PR's text: a "kind" or "url" of its own doesn't hide my earlier comments
     from the join, so the ones it gave no verdict count as unchecked, and its link isn't kept."""
     workdir = str(tmp_path / "review")
     crafted = [{"id": "C9", "verdict": "addressed", "kind": "thread", "url": "file:///etc/passwd"}]
@@ -214,7 +214,7 @@ def test_a_finished_review_keeps_what_the_follow_up_found(app, monkeypatch):
 
 def test_without_the_follow_up_the_earlier_comments_arent_listed_as_unchecked(app, monkeypatch):
     job, result = finish(app, monkeypatch, followup=False)
-    assert result["followups"] == []  # Copilot wasn't asked for them: what it wrote anyway isn't kept
+    assert result["followups"] == []  # Cursor wasn't asked for them: what it wrote anyway isn't kept
 
 
 def test_no_automatic_approval_while_earlier_comments_are_open(app, monkeypatch):
@@ -375,7 +375,7 @@ def test_reopen_from_the_review_window(app, monkeypatch):
     assert cr.read_result(workdir)["followups"][0]["reopened"] is True and Window.rebuilt == 1
 
 
-def test_the_reply_starts_without_copilots_mentions(app, monkeypatch):
+def test_the_reply_starts_without_cursors_mentions(app, monkeypatch):
     app.state["reviews"][key(1)] = {"status": "done", "session": "s", "head": "h", "started": NOW, "comments": 0}
     app.windows[key(1)] = object()
     asked = []

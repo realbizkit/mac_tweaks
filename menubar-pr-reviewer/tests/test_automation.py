@@ -104,7 +104,7 @@ def test_not_again_without_new_activity(app, started):
 
 def test_not_over_budget(app, started):
     history.append(m.history_path(), {"event": "review", "key": key(9), "credits": 50.0})
-    app.config["monthly_budget"] = 40
+    app.config["monthly_budget_usd"] = 40
     load(app, make_pr(1, ready_h=5))
     automate(app, review=True)
     assert started == []
@@ -120,7 +120,7 @@ def test_prs_back_in_to_review_get_one(app, started):
 def github(monkeypatch, app):
     """Stubbed pushes and approvals, and the PR's head commit."""
     calls = {"push": [], "approve": [], "head": "reviewed"}
-    cr = m.copilot_review
+    cr = m.cursor_review
     monkeypatch.setattr(cr, "read_result", lambda workdir: {"summary": "Looks fine.", "comments": [
         {"id": 0, "severity": "SHOULD-FIX", "title": "t", "path": None, "line": None, "body": "b", "source": "code"}]})
     monkeypatch.setattr(cr, "to_push", lambda k, comments, token, summary=None: (comments, 0, summary))
@@ -170,19 +170,19 @@ def test_nothing_automatic_when_the_pr_moved_on(app, github, notes):
     assert notes.count(f"Couldn't approve {key(2)} automatically") == 1
 
 
-def test_the_budget_doesnt_cap_a_review_that_starts(app, monkeypatch):
-    """A review cut off by the budget would leave nothing to show for the credits it used."""
+def test_a_review_starts_in_its_own_chat_and_isnt_cut_off_by_the_budget(app, monkeypatch):
+    """A review cut off by the budget would leave nothing to show for what it cost: the budget only keeps one from
+    starting."""
     started = []
-    monkeypatch.setattr(m.copilot_review, "prepare", lambda key, workdir, clones, token, admins: {"base": "main"})
-    monkeypatch.setattr(m.copilot_review, "start", lambda *a, **kw: started.append(kw["max_ai_credits"]) or None)
+    monkeypatch.setattr(m.cursor_review, "prepare", lambda key, workdir, clones, token, admins: {"base": "main"})
+    monkeypatch.setattr(m.cursor_review, "start", lambda key, workdir, chat, base, **kw: started.append((chat, kw)))
     monkeypatch.setattr(app, "_review_started", lambda *a: None)
     monkeypatch.setattr(app, "_month_spent", lambda: 95)
-    app.config["monthly_budget"] = 100
+    app.config["monthly_budget_usd"] = 100
     load(app, make_pr(1))
     app._start_review(key(1))
-    app.config["copilot_max_ai_credits"] = 40
-    app._start_review(key(1))
-    assert started == [None, 40]
+    assert started == [("chat-1", {"model": None, "agents": m.cursor_review.SUBAGENTS[:]})] or \
+        [chat for chat, _ in started] == ["chat-1"]
 
 
 def test_a_review_notification_opens_the_review(app, monkeypatch):

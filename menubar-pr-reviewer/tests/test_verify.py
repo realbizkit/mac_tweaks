@@ -11,7 +11,7 @@ UNSIGNED = {"severity": "MUST-FIX", "title": "Unsigned", "path": "a.ts", "line":
 
 
 def finish(app, monkeypatch, verified):
-    """A review whose Copilot exited after writing one signed-off and one unsigned comment."""
+    """A review whose Cursor exited after writing one signed-off and one unsigned comment."""
     load(app, make_pr(1, ready_h=5))
     app.state["reviews"][key(1)] = {"status": "running", "session": "s", "started": NOW, "pid": 1,
                                      "verified": verified}
@@ -19,10 +19,10 @@ def finish(app, monkeypatch, verified):
     os.makedirs(workdir)
     with open(os.path.join(workdir, "result.json"), "w") as f:
         json.dump({"summary": "S", "comments": [SIGNED, UNSIGNED]}, f)
-    monkeypatch.setattr(m.copilot_review, "alive", lambda pid: False)
-    monkeypatch.setattr(m.copilot_review, "credits", lambda workdir, session: {"total": 1.0, "agents": []})
+    monkeypatch.setattr(m.cursor_review, "alive", lambda pid: False)
+    monkeypatch.setattr(m.cursor_review, "credits", lambda workdir, session: {"total": 1.0, "agents": []})
     app._check_reviews()
-    return app.state["reviews"][key(1)], m.copilot_review.read_result(workdir)
+    return app.state["reviews"][key(1)], m.cursor_review.read_result(workdir)
 
 
 def test_comments_verification_didnt_sign_off_are_held_back(app, monkeypatch):

@@ -20,7 +20,7 @@ def github(monkeypatch):
             raise calls["error"]
         calls["approve"].append((k, head))
 
-    monkeypatch.setattr(m.copilot_review, "approve", approve)
+    monkeypatch.setattr(m.cursor_review, "approve", approve)
     return calls
 
 
@@ -73,7 +73,7 @@ def test_a_failed_approval_says_why(app, github, alerts):
     assert app.approving == set()
 
 
-def test_a_copilot_review_with_comments_stays(app, github, alerts):
+def test_a_cursor_review_with_comments_stays(app, github, alerts):
     load(app, make_pr(1, **ADDRESSED), make_pr(2, **ADDRESSED))
     for number, comments in ((1, 3), (2, 0)):
         app.state["reviews"][key(number)] = {"status": "done", "session": "s", "started": 0, "comments": comments,
@@ -101,12 +101,12 @@ def test_an_edit_is_saved_and_counted(app, tmp_path):
     os.makedirs(workdir)
     with open(os.path.join(workdir, "result.json"), "w") as f:
         json.dump({"summary": "S", "comments": [{"severity": "CONSIDER", "path": None, "body": "b"}]}, f)
-    result = m.copilot_review.read_result(workdir)
+    result = m.cursor_review.read_result(workdir)
     result["comments"][0].update(severity="MUST-FIX", body="Mine.", edited=True)
     app._save_edits(key(1), "other session", result)  # a review that's been replaced: nothing happens
-    assert m.copilot_review.read_result(workdir)["comments"][0]["body"] == "b"
+    assert m.cursor_review.read_result(workdir)["comments"][0]["body"] == "b"
     app._save_edits(key(1), "s", result)
-    assert m.copilot_review.read_result(workdir)["comments"][0]["body"] == "Mine."
+    assert m.cursor_review.read_result(workdir)["comments"][0]["body"] == "Mine."
     assert app.state["reviews"][key(1)]["must_fix"] == 1
 
 
@@ -132,7 +132,7 @@ def test_a_review_that_found_nothing_has_approve_on_its_row(app):
 
 
 def test_its_approve_approves_the_reviewed_commit(app, github, alerts, notes, monkeypatch):
-    monkeypatch.setattr(m.copilot_review, "head_sha", lambda k, token: "reviewed")
+    monkeypatch.setattr(m.cursor_review, "head_sha", lambda k, token: "reviewed")
     load(app, make_pr(1))
     found_nothing(app, 1)
     press_review(app, key(1))
@@ -143,7 +143,7 @@ def test_its_approve_approves_the_reviewed_commit(app, github, alerts, notes, mo
 
 
 def test_its_approve_asks_about_new_commits(app, github, alerts, monkeypatch):
-    monkeypatch.setattr(m.copilot_review, "head_sha", lambda k, token: "newer")
+    monkeypatch.setattr(m.cursor_review, "head_sha", lambda k, token: "newer")
     load(app, make_pr(1))
     found_nothing(app, 1)
     press_review(app, key(1))
@@ -152,7 +152,7 @@ def test_its_approve_asks_about_new_commits(app, github, alerts, monkeypatch):
 
 
 def test_its_approve_says_why_it_failed(app, github, alerts, monkeypatch):
-    monkeypatch.setattr(m.copilot_review, "head_sha", lambda k, token: "reviewed")
+    monkeypatch.setattr(m.cursor_review, "head_sha", lambda k, token: "reviewed")
     github["error"] = RuntimeError("Can not approve your own pull request")
     load(app, make_pr(1))
     found_nothing(app, 1)

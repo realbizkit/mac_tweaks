@@ -45,12 +45,12 @@ def test_track_and_remove_repos(app):
 def test_numbers_are_saved_or_explained(app):
     assert app.set_poll("5") is None and app.set_wait("0") is None and app.set_budget("250") is None
     config = m.load_config()
-    assert (config["poll_minutes"], config["automation"]["wait_minutes"], config["monthly_budget"]) == (5, 0, 250)
+    assert (config["poll_minutes"], config["automation"]["wait_minutes"], config["monthly_budget_usd"]) == (5, 0, 250)
 
     assert app.set_poll("0") and app.set_wait("-1") and app.set_budget("-5")
     assert m.load_config() == config  # nothing saved
     assert app.set_budget("") is None
-    assert "monthly_budget" not in m.load_config()
+    assert "monthly_budget_usd" not in m.load_config()
 
 
 def test_author_lists(app):
@@ -84,8 +84,8 @@ def test_automation_switches(app, monkeypatch):
 
 def test_budget_share_is_colored(app):
     app.month_spent = 10.0
-    assert app._spending_summary() == [("Today 10.0 · this week 10.0 · this month 10.0 AIC", None)]
-    app.config["monthly_budget"] = 100
+    assert app._spending_summary() == [("Today $10.00 · this week $10.00 · this month $10.00", None)]
+    app.config["monthly_budget_usd"] = 100
     assert ("10%", m.GREEN) in app._spending_summary()
     app.month_spent = 85.0
     assert ("85%", m.AMBER) in app._spending_summary()
@@ -105,9 +105,9 @@ def test_repo_admins(app):
 
 def test_reviews_get_the_repos_admins(app, monkeypatch):
     given = []
-    monkeypatch.setattr(m.copilot_review, "prepare",
+    monkeypatch.setattr(m.cursor_review, "prepare",
                         lambda key, workdir, clones, token, admins: given.append(admins) or {"base": "main"})
-    monkeypatch.setattr(m.copilot_review, "start", lambda *a, **kw: None)
+    monkeypatch.setattr(m.cursor_review, "start", lambda *a, **kw: None)
     monkeypatch.setattr(app, "_review_started", lambda *a: None)
     load(app, make_pr(1))
     app.set_admins("acme/web", "alice")
@@ -115,75 +115,18 @@ def test_reviews_get_the_repos_admins(app, monkeypatch):
     assert given == [["alice"]]
 
 
-def test_set_effort_and_context(app):
-    app.set_review_option("copilot_effort", "xhigh")
-    app.set_review_option("copilot_context", "default")
-    config = m.load_config()
-    assert (config["copilot_effort"], config["copilot_context"]) == ("xhigh", "default")
-
-
-def test_reviews_start_with_the_chosen_model_effort_context_and_subagents(app, monkeypatch):
+def test_reviews_start_with_the_chosen_model_and_subagents(app, monkeypatch):
     started = []
-    monkeypatch.setattr(m.copilot_review, "prepare", lambda key, workdir, clones, token, admins: {"base": "main"})
-    monkeypatch.setattr(m.copilot_review, "start", lambda *a, **kw: started.append(kw) or None)
+    monkeypatch.setattr(m.cursor_review, "prepare", lambda key, workdir, clones, token, admins: {"base": "main"})
+    monkeypatch.setattr(m.cursor_review, "start", lambda *a, **kw: started.append(kw) or None)
     monkeypatch.setattr(app, "_review_started", lambda *a: None)
     load(app, make_pr(1))
-    app.set_model("claude-opus-5.5")
-    app.set_review_option("copilot_effort", "high")
+    app.set_model("claude-opus-5")
     app.set_agent("prr-conventions", False)
     app._start_review(key(1))
-    assert {k: started[0][k] for k in ("model", "effort", "context", "agents")} == {
-        "model": "claude-opus-5.5", "effort": "high", "context": "long_context",
-        "agents": ["prr-acceptance", "prr-docs", "prr-code", "prr-tests", "prr-simplicity", "prr-verify"]}
+    assert started[0] == {"model": "claude-opus-5",
+                          "agents": ["prr-acceptance", "prr-docs", "prr-code", "prr-tests", "prr-simplicity",
+                                     "prr-verify"]}
     job = app.state["reviews"][key(1)]
-    assert (job["model"], job["effort"], job["context"]) == ("claude-opus-5.5", "high", "long_context")
+    assert job["model"] == "claude-opus-5" and "effort" not in job and "context" not in job
     assert job["verified"]  # only what verification signs off will reach me
-
-
-def test_without_verification_the_comments_are_not_held_back(app, monkeypatch):
-    monkeypatch.setattr(m.copilot_review, "prepare", lambda key, workdir, clones, token, admins: {"base": "main"})
-    monkeypatch.setattr(m.copilot_review, "start", lambda *a, **kw: None)
-    monkeypatch.setattr(app, "_review_started", lambda *a: None)
-    load(app, make_pr(1))
-    app.set_agent("prr-verify", False)
-    app._start_review(key(1))
-    assert app.state["reviews"][key(1)]["verified"] is False
-
-
-def test_set_model(app):
-    app.set_model("gpt-6.1-sol")
-    assert m.load_config()["copilot_model"] == "gpt-6.1-sol"
-    app.set_model(None)
-    assert "copilot_model" not in m.load_config()
-
-
-def test_subagents_can_be_turned_off_but_not_every_check(app):
-    *rest, last = m.copilot_review.CHECKERS
-    for agent in rest + ["prr-followup", "prr-verify"]:  # Follow-up isn't a check: it has nothing to do on a new PR
-        assert app.set_agent(agent, False) is None
-    assert m.review_agents(m.load_config()) == [last]
-    assert app.set_agent(last, False) == "At least one check has to run."  # Verification would have nothing to do
-    assert m.review_agents(m.load_config()) == [last]
-    assert app.set_agent(rest[0], True) is None and app.set_agent(rest[0], True) is None
-    assert m.load_config()["copilot_agents_off"] == rest[1:] + ["prr-followup", "prr-verify"]
-
-
-def test_a_window_taller_than_its_screen_shrinks_from_the_bottom(monkeypatch):
-    import stats_view
-
-    class Window:
-        def __init__(self, height):
-            self.rect = m.NSMakeRect(100, 50, 600, height)
-
-        def frame(self):
-            return self.rect
-
-        def setFrame_display_(self, rect, display):
-            self.rect = rect
-
-    monkeypatch.setattr(stats_view, "screen_room", lambda window: 800)
-    tall, short = Window(1250), Window(500)
-    for window in (tall, short):
-        stats_view.fit_on_screen(window)
-    assert (tall.rect.size.height, tall.rect.origin.y + tall.rect.size.height) == (800, 1300)  # its top stays
-    assert short.rect.size.height == 500

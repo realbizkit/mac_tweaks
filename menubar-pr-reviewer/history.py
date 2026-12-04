@@ -1,24 +1,28 @@
 """The review history: one JSON object per line, appended as things happen.
 
-Events (all have "event", "key" and "at", a Unix time):
-- review: a Copilot review ended. "status" (done, failed or stopped), "started", "title", "author", "credits",
-  "agents" ([[label, credits]]), "tokens", "models" ([[model, credits]], the most first; model ids alone in
-  older events), "model" (what it was started with: a model id, "auto", or missing), "effort" and "context"
-  (its reasoning effort and context tier, missing in older events), "comments", "must_fix"
-- recheck: Copilot's verifier checked one comment again, after the explanation questioned it. "status",
-  "credits", "agents", "tokens", "models", "model", "effort", "context" as in review, and "outcome" (kept, corrected,
-  dropped). Its credits count in the totals, per day, per agent and per model; it isn't a review round.
-- explain: Copilot explained one comment. "status", "credits", "agents", "tokens", "models", "model", "effort",
-  "context" as in recheck, and "verdict" (correct, partly, incorrect or None). Counted as a recheck is.
+Events (all have "event", "key" and "at", a Unix time). "credits" is what a run cost in US dollars, and "session" the
+run's chat: the cost is only known hours after the run ended, so load() takes it, with the models and tokens, from
+usage.py's ledger by session, in place of what the event was written with.
+- review: a Cursor review ended. "status" (done, failed or stopped), "started", "title", "author", "credits",
+  "session", "tokens", "models" ([[model, credits]], the most first), "model" (what it was started with: a model id,
+  "auto", or missing), "comments", "must_fix"
+- recheck: Cursor's verifier checked one comment again, after the explanation questioned it. "status", "credits",
+  "session", "tokens", "models", "model" as in review, and "outcome" (kept, corrected, dropped). Its cost counts in
+  the totals, per day, per kind and per model; it isn't a review round.
+- explain: Cursor explained one comment. "status", "credits", "session", "tokens", "models", "model" as in recheck,
+  and "verdict" (correct, partly, incorrect or None). Counted as a recheck is.
 - push: its comments were posted. "posted", "skipped"
 - approve: the PR was approved from the review window
 - discard: the review was discarded
 """
 import json
+import os
 import time
 from datetime import datetime, timedelta
 
-SPENDING = ("review", "recheck", "explain")  # the events that use AI credits
+import usage
+
+SPENDING = ("review", "recheck", "explain")  # the events that cost money
 FOLLOWING = ("recheck", "explain")  # spending on one comment of a review, after it
 
 
@@ -28,6 +32,11 @@ def append(path, event):
 
 
 def load(path):
+    """The events, with what their runs cost where usage.py's ledger next to the file knows."""
+    return usage.overlay(_read(path), os.path.join(os.path.dirname(path), "usage.json"))
+
+
+def _read(path):
     events = []
     try:
         with open(path) as f:
@@ -55,7 +64,7 @@ def periods(now=None):
 
 
 def spending(events, now=None):
-    """[(label, AI credits, reviews)] for each period."""
+    """[(label, dollars, reviews)] for each period."""
     spent = [e for e in events if e["event"] in SPENDING]
     return [
         (label, sum(e.get("credits") or 0 for e in spent if e["at"] >= start),
@@ -65,7 +74,7 @@ def spending(events, now=None):
 
 
 def daily(events, days=30, now=None):
-    """[(date, AI credits, reviews)] for each of the last `days` days, today included, oldest first."""
+    """[(date, dollars, reviews)] for each of the last `days` days, today included, oldest first."""
     today = datetime.fromtimestamp(now or time.time()).date()
     totals = {today - timedelta(days=i): [0.0, 0] for i in range(days)}
     for e in events:
@@ -77,24 +86,21 @@ def daily(events, days=30, now=None):
     return [(day, *totals[day]) for day in sorted(totals)]
 
 
+KINDS = {"review": "Reviews", "explain": "Explanations", "recheck": "Re-checks"}
+
+
 def by_agent(events, since):
-    """[(agent, AI credits)] of the reviews since a time, the most expensive first. Stopped reviews, and ones
-    without a per-agent breakdown, are in "Not broken down"."""
-    totals, rest = {}, 0.0
+    """[(kind, dollars)] since a time, the most expensive first: reviews, explanations and re-checks. Cursor's usage
+    doesn't say which subagent a model call was for."""
+    totals = {}
     for e in events:
-        if e["event"] not in SPENDING or e["at"] < since:
-            continue
-        agents = e.get("agents") or []
-        for label, credits in agents:
-            totals[label] = totals.get(label, 0) + credits
-        rest += (e.get("credits") or 0) - sum(credits for _, credits in agents)
-    if rest > 0.05:
-        totals["Not broken down"] = rest
+        if e["event"] in SPENDING and e["at"] >= since:
+            totals[KINDS[e["event"]]] = totals.get(KINDS[e["event"]], 0) + (e.get("credits") or 0)
     return sorted(totals.items(), key=lambda item: -item[1])
 
 
 def review_models(e):
-    """[(model, AI credits)] of a review event. Without per-model credits: an older event's one model, or the model
+    """[(model, dollars)] of a review event. Without per-model costs: an older event's one model, or the model
     it was started with (a stopped review has no final metrics), else "Unknown"."""
     models = e.get("models") or []
     credits = e.get("credits") or 0
@@ -106,7 +112,7 @@ def review_models(e):
 
 
 def by_model(events, since):
-    """[(model, AI credits)] of the reviews since a time, the most expensive first."""
+    """[(model, dollars)] of the reviews since a time, the most expensive first."""
     totals = {}
     for e in events:
         if e["event"] in SPENDING and e["at"] >= since:
@@ -163,16 +169,18 @@ def tokens_text(n):
     return str(int(n))
 
 
+def cost_text(e):
+    """An event's cost, or "cost pending" while Cursor's usage events don't show it yet."""
+    return usage.money(e["credits"]) if e.get("credits") else ("cost pending" if e.get("pending") else usage.money(0))
+
+
 def round_text(r):
-    """One review round, e.g. "9 Oct 10:20 · claude-sonnet-5.5 · 31.7 AIC · 1.2M tokens · 4 comments (1 must-fix) · pushed 3, approved"."""
+    """One review round, e.g. "9 Oct 10:20 · claude-sonnet-5 · $1.20 · 1.2M tokens · 4 comments (1 must-fix) · pushed 3, approved"."""
     parts = [datetime.fromtimestamp(r["at"]).strftime("%-d %b %H:%M")]
     models = ", ".join(m for m, _ in review_models(r) if m != "Unknown")
-    options = [r["effort"]] if r.get("effort") else []
-    if r.get("context"):
-        options.append("long context" if r["context"] == "long_context" else "standard context")
-    if models or options:
-        parts.append(f'{models} ({", ".join(options)})' if models and options else models or ", ".join(options))
-    parts.append(f'{r.get("credits") or 0:.1f} AIC')
+    if models:
+        parts.append(models)
+    parts.append(cost_text(r))
     if r.get("tokens"):
         parts.append(f'{tokens_text(r["tokens"])} tokens')
     if r.get("status") == "done":
@@ -185,7 +193,7 @@ def round_text(r):
         found = [a for a in r["actions"] if a["event"] == event]
         if found:
             spent = sum(a.get("credits") or 0 for a in found)
-            done.append(f'{len(found)} {noun}{"s" if len(found) != 1 else ""} ({spent:.1f} AIC)')
+            done.append(f'{len(found)} {noun}{"s" if len(found) != 1 else ""} ({usage.money(spent)})')
     for a in r["actions"]:
         if a["event"] == "push":
             done.append(f'pushed {a.get("posted", 0)}' + (" and the summary" if a.get("summary") else ""))

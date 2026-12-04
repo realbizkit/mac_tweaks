@@ -14,10 +14,10 @@ def config_path(tmp_path, monkeypatch):
 
 
 def test_defaults_for_missing_and_bad_values(config_path):
-    config_path.write_text(json.dumps({"repos": [], "monthly_budget": -5, "poll_minutes": "often",
+    config_path.write_text(json.dumps({"repos": [], "monthly_budget_usd": -5, "poll_minutes": "often",
                                        "automation": {"wait_minutes": True, "review": "yes", "approve": True}}))
     config = m.load_config()
-    assert "monthly_budget" not in config
+    assert "monthly_budget_usd" not in config
     assert config["poll_minutes"] == 15
     assert config["automation"] == {"wait_minutes": 30, "review": False, "push": False, "approve": True,
                                     "explain": False, "recheck": False}
@@ -25,23 +25,32 @@ def test_defaults_for_missing_and_bad_values(config_path):
 
 
 def test_review_model(config_path):
-    config_path.write_text(json.dumps({"repos": [], "copilot_model": "gpt-6.1-sol"}))
-    assert m.load_config()["copilot_model"] == "gpt-6.1-sol"
+    config_path.write_text(json.dumps({"repos": [], "cursor_model": "gpt-6.1-sol"}))
+    assert m.load_config()["cursor_model"] == "gpt-6.1-sol"
     for bad in ("", " ", 5, None):
-        config_path.write_text(json.dumps({"repos": [], "copilot_model": bad}))
-        assert "copilot_model" not in m.load_config()  # Copilot's default
+        config_path.write_text(json.dumps({"repos": [], "cursor_model": bad}))
+        assert "cursor_model" not in m.load_config()  # Cursor's default
 
 
-def test_review_effort_and_context(config_path):
-    config_path.write_text(json.dumps({"repos": []}))
+def test_settings_from_the_copilot_days_are_dropped_or_carried_over(config_path):
+    config_path.write_text(json.dumps({
+        "repos": [], "monthly_budget": 250, "copilot_max_ai_credits": 50, "copilot_model": "claude-sonnet-5.5",
+        "copilot_effort": "max", "copilot_context": "default", "explain_effort": "low", "explain_context": "default",
+        "copilot_agents_off": ["prr-simplicity"], "copilot_agent_colors": {"prr-code": "#112233"}}))
     config = m.load_config()
-    assert (config["copilot_effort"], config["copilot_context"]) == ("medium", "long_context")  # the defaults
-    config_path.write_text(json.dumps({"repos": [], "copilot_effort": "max", "copilot_context": "default"}))
-    config = m.load_config()
-    assert (config["copilot_effort"], config["copilot_context"]) == ("max", "default")
-    config_path.write_text(json.dumps({"repos": [], "copilot_effort": "huge", "copilot_context": 5}))
-    config = m.load_config()
-    assert (config["copilot_effort"], config["copilot_context"]) == ("medium", "long_context")
+    for gone in ("monthly_budget", "copilot_max_ai_credits", "copilot_model", "copilot_effort", "copilot_context",
+                 "explain_effort", "explain_context", "copilot_agents_off", "copilot_agent_colors"):
+        assert gone not in config  # AI credits and Copilot's model ids mean nothing to Cursor
+    assert "monthly_budget_usd" not in config and "cursor_model" not in config
+    assert config["cursor_agents_off"] == ["prr-simplicity"]  # the checks and their colours carry over
+    assert config["cursor_agent_colors"] == {"prr-code": "#112233"}
+
+
+def test_the_account_email_is_kept_only_when_it_is_one(config_path):
+    config_path.write_text(json.dumps({"repos": [], "cursor_email": "me@acme.com"}))
+    assert m.load_config()["cursor_email"] == "me@acme.com"
+    config_path.write_text(json.dumps({"repos": [], "cursor_email": "me"}))
+    assert "cursor_email" not in m.load_config()
 
 
 def test_a_broken_config_is_an_error(config_path):
@@ -83,8 +92,8 @@ def test_cli(config_path, capsys):
     assert cli(capsys, "filter") == "none"  # editing a list doesn't put it in use
     assert cli(capsys, "filter", "block") == "block"
     assert cli(capsys, "allow", "--remove", "alice", "carol") == "(everyone)"
-    assert cli(capsys, "budget", "250") == "250 AIC a month, 0.0 used"
-    assert cli(capsys, "budget", "--off") == "No limit, 0.0 AIC used this month"
+    assert cli(capsys, "budget", "250") == "$250.00 a month, $0.00 used"
+    assert cli(capsys, "budget", "--off") == "No limit, $0.00 used this month"
     assert cli(capsys, "list").splitlines() == ["acme/web", "filter: block", "allow: (everyone)",
                                                      "block: renovate[bot]"]
     assert cli(capsys, "admins", "Acme/Web", "alice", "@Bob") == "alice, Bob"
@@ -103,11 +112,11 @@ def test_cli(config_path, capsys):
 
 def test_subagents_that_are_off(config_path):
     config_path.write_text(json.dumps({"repos": []}))
-    assert m.review_agents(m.load_config()) == m.copilot_review.SUBAGENTS  # all on by default
-    config_path.write_text(json.dumps({"repos": [], "copilot_agents_off": ["prr-docs", "prr-gone", 5]}))
+    assert m.review_agents(m.load_config()) == m.cursor_review.SUBAGENTS  # all on by default
+    config_path.write_text(json.dumps({"repos": [], "cursor_agents_off": ["prr-docs", "prr-gone", 5]}))
     config = m.load_config()
-    assert config["copilot_agents_off"] == ["prr-docs"]
+    assert config["cursor_agents_off"] == ["prr-docs"]
     assert "prr-docs" not in m.review_agents(config)
-    for bad in ("prr-docs", m.copilot_review.SUBAGENTS):  # not a list; every one off
-        config_path.write_text(json.dumps({"repos": [], "copilot_agents_off": bad}))
-        assert m.load_config()["copilot_agents_off"] == []
+    for bad in ("prr-docs", m.cursor_review.SUBAGENTS):  # not a list; every one off
+        config_path.write_text(json.dumps({"repos": [], "cursor_agents_off": bad}))
+        assert m.load_config()["cursor_agents_off"] == []

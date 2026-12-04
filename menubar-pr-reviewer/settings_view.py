@@ -1,5 +1,5 @@
-"""The Settings window: the tracked repos, how often to check, the author lists, the budget, the review model,
-effort, context and subagents, the automation, and what explanations run on.
+"""The Settings window: the tracked repos, how often to check, the author lists, the budget, the review model and
+subagents, the automation, and what explanations run on.
 
 Changes apply right away: a text field when you press Return or leave it, a checkbox or a pop-up when you click it. The app
 calls update() whenever the config changes, also from outside the window (the command line, a hand edit).
@@ -39,8 +39,9 @@ from AppKit import (
 )
 from Foundation import NSMakePoint, NSMakeRect, NSMakeSize, NSObject
 
-import copilot_review
+import cursor_review
 import flow
+import usage
 from stats_view import FlippedView, screen_room
 
 WIDTH = 600
@@ -55,35 +56,24 @@ FIELDS = (  # name, label, width (None: the whole column), unit
     ("poll", "Check for PRs every", 60, "minutes"),
     ("allow", "Only PRs by", None, None),
     ("block", "Skip PRs by", None, None),
-    ("budget", "Monthly AI credit budget", 80, "AIC"),
+    ("budget", "Monthly budget", 80, "USD"),
     ("wait", "Wait before reviewing", 60, "minutes"),
 )
 MODEL_W = 280
-EFFORTS = [("none", "None"), ("minimal", "Minimal"), ("low", "Low"), ("medium", "Medium"), ("high", "High"),
-           ("xhigh", "Extra high"), ("max", "Max")]
-CONTEXTS = [("default", "Standard"), ("long_context", "Long context")]
-OPTIONS = (  # config key, label, [(value, title)]: the pop-ups under Review model
-    ("copilot_effort", "Thinking effort", EFFORTS),
-    ("copilot_context", "Context window", CONTEXTS),
-)
 AUTHOR_FILTERS = [("none", "None: everyone's PRs"), ("allow", "Allow list: only PRs by"),
                   ("block", "Block list: skip PRs by")]  # the pop-up above the two lists
-EXPLAIN_OPTIONS = (  # the same, under Explain model
-    ("explain_effort", "Thinking effort", EFFORTS),
-    ("explain_context", "Context window", CONTEXTS),
-)
 
 AUTOMATION = (  # in the order a review goes through them
     ("review", "Review automatically", "PRs in To review, once the wait is over"),
     ("explain", "Explain comments automatically",
-     "Finished reviews' comments without a current explanation, also after a re-check or an edit, on AI credits"),
-    ("recheck", "Re-check with Copilot automatically",
-     f"When the explainer disagrees, up to {flow.AUTO_ROUNDS} rounds per comment, on AI credits. With both on: "
+     "Finished reviews' comments without a current explanation, also after a re-check or an edit, at the usual cost"),
+    ("recheck", "Re-check with Cursor automatically",
+     f"When the explainer disagrees, up to {flow.AUTO_ROUNDS} rounds per comment, at the usual cost. With both on: "
      "until they agree"),
     ("push", "Push comments automatically",
      "An automatic review's comments, once the explainer agrees with every one. Needs Explain and Re-check on"),
     ("approve", "Approve when there are no comments",
-     "Finished reviews in To review that found nothing, or whose comments Copilot all dropped"),
+     "Finished reviews in To review that found nothing, or whose comments Cursor all dropped"),
 )
 
 
@@ -140,7 +130,7 @@ class SettingsWindow:
     def __init__(self, actions):
         """actions: the app. It has track_repo(text) and set_poll / set_wait / set_budget(text), which return an
         error message or None, set_authors(name, text), set_author_filter(mode), set_admins(key, text), remove_repo(key),
-        set_automation(name, on), set_model(model or None), set_review_option(key, value), set_agent(name, on),
+        set_automation(name, on), set_model(model or None), set_agent(name, on),
         which returns an error message or None, set_agent_color(name, rgb) and show_prompt(_)."""
         self.actions = actions
         self.targets = []  # AppKit doesn't retain targets
@@ -149,7 +139,7 @@ class SettingsWindow:
         self.repo_error = None
         self.config = self.repos = None
         self.month_spent, self.budget_share = 0.0, None
-        self.models = (None, [])  # (Copilot's default model or None, the models it offers)
+        self.models = (None, [])  # (Cursor's default model or None, the models it offers)
         self.model_values = {}  # per pop-up, per item: the model id, None for the default, "-" for a separator
         self.colors = {}  # the checks' colours, {agent name: rgb}
         self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
@@ -173,7 +163,7 @@ class SettingsWindow:
         self.window.setContentView_(self.scroll)
         self.content_height = None  # the settings' height, as last laid out
 
-        self.headings = {name: self._heading(name) for name in ("Repositories", "Pull requests", "Copilot reviews",
+        self.headings = {name: self._heading(name) for name in ("Repositories", "Pull requests", "Cursor reviews",
                                                                  "Automation", "Explanations")}
         self.repo_box = BoxView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH - 2 * MARGIN, REPO_ROW))
         self.view.addSubview_(self.repo_box)
@@ -221,31 +211,21 @@ class SettingsWindow:
         self.explain_hint = _label("", 11, NSColor.secondaryLabelColor(), wrap=True)
         for view in (self.explain_label, self.explain_popup, self.explain_hint):
             self.view.addSubview_(view)
-        self.options = {}  # config key -> (label, pop-up, values)
-        for key, text, choices in OPTIONS + EXPLAIN_OPTIONS:
-            label = _label(text + ":")
-            label.setAlignment_(NSTextAlignmentRight)
-            popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, 160, 25), False)
-            popup.addItemsWithTitles_([title for _, title in choices])
-            self._on(popup, lambda key=key: self._pick_option(key))
-            self.view.addSubview_(label)
-            self.view.addSubview_(popup)
-            self.options[key] = (label, popup, [value for value, _ in choices])
         self.agents_label = _label("Subagents:")
         self.agents_label.setAlignment_(NSTextAlignmentRight)
         self.agents_hint = _label("", 11, NSColor.secondaryLabelColor(), wrap=True)
         self.view.addSubview_(self.agents_label)
         self.view.addSubview_(self.agents_hint)
         self.agent_checks = {}
-        for name in copilot_review.SUBAGENTS:
+        for name in cursor_review.SUBAGENTS:
             target = self._target(lambda name=name: self._toggle_agent(name))
-            box = NSButton.checkboxWithTitle_target_action_(copilot_review.AGENT_LABELS[name], target, "fire:")
+            box = NSButton.checkboxWithTitle_target_action_(cursor_review.AGENT_LABELS[name], target, "fire:")
             self.view.addSubview_(box)
             self.agent_checks[name] = box
         self.agent_wells = {}  # the checks' colours in the review window; Verification has none
-        for name in copilot_review.FINDERS:
+        for name in cursor_review.FINDERS:
             well = NSColorWell.colorWellWithStyle_(NSColorWellStyleMinimal)
-            well.setToolTip_(f"The colour of {copilot_review.AGENT_LABELS[name]} in the review window")
+            well.setToolTip_(f"The colour of {cursor_review.AGENT_LABELS[name]} in the review window")
             self._on(well, lambda name=name: self._pick_color(name))
             self.view.addSubview_(well)
             self.agent_wells[name] = well
@@ -363,7 +343,7 @@ class SettingsWindow:
         y += 34
         for name in ("allow", "block"):
             field(name)
-        heading("Copilot reviews")
+        heading("Cursor reviews")
         field("budget")
         def popups(rows):
             nonlocal y
@@ -373,8 +353,7 @@ class SettingsWindow:
                 place(popup, CONTROL_X - 3, width, 25)  # the pop-up's bezel is inset: line it up with the fields
                 y += 30
 
-        popups([(self.model_label, self.model_popup, MODEL_W)]
-               + [(self.options[key][0], self.options[key][1], 160) for key, _, _ in OPTIONS])
+        popups([(self.model_label, self.model_popup, MODEL_W)])
         hint(self.model_hint, CONTROL_X, CONTROL_W)
         y += 12
         place(self.agents_label, MARGIN, LABEL_W, 17)
@@ -397,8 +376,7 @@ class SettingsWindow:
             hint(label, CONTROL_X + 20, CONTROL_W - 20)
             y += 10
         heading("Explanations")
-        popups([(self.explain_label, self.explain_popup, MODEL_W)]
-               + [(self.options[key][0], self.options[key][1], 160) for key, _, _ in EXPLAIN_OPTIONS])
+        popups([(self.explain_label, self.explain_popup, MODEL_W)])
         hint(self.explain_hint, CONTROL_X, CONTROL_W)
         y += 10
 
@@ -437,7 +415,7 @@ class SettingsWindow:
 
     def update(self, config, repos, month_spent, budget_share=None, models=(None, []), colors=None):
         """repos: [(owner/repo, status line, LED image, admins comma-separated)]. budget_share: (percentage, rgb) of the budget used.
-        models: (the model Copilot uses by default or None, the models it offers).
+        models: (the model Cursor uses by default or None, the models it offers).
         colors: the checks' colours in the review window, {agent name: rgb}."""
         self.colors = colors or {}
         self.config, self.month_spent, self.budget_share, self.models = config, month_spent, budget_share, models
@@ -448,7 +426,7 @@ class SettingsWindow:
 
     def _refresh(self):
         config, automation = self.config, self.config["automation"]
-        budget = config.get("monthly_budget")
+        budget = config.get("monthly_budget_usd")
         values = {
             "poll": f'{config["poll_minutes"]:g}',
             "allow": ", ".join(config["allow"]),
@@ -460,7 +438,7 @@ class SettingsWindow:
             "poll": "Each check is one GitHub request per repo and 50 open PRs.",
             "allow": "GitHub logins, separated by commas. Empty: everyone's PRs.",
             "block": "Their PRs never show up in To review.",
-            "budget": [(f"{self.month_spent:.1f} AIC used this month", None)]
+            "budget": [(f"{usage.money(self.month_spent)} used this month, as far as Cursor's usage events show", None)]
                       + ([(" (", None), self.budget_share, (")", None)] if self.budget_share else [])
                       + [(". Once the budget is used up, no new review starts. Empty: no limit.", None)],
             "wait": "After the PR is marked ready, pushed to, or replied to in your threads.",
@@ -485,10 +463,8 @@ class SettingsWindow:
             else:
                 f["hint"].setAttributedStringValue_(_colored([(hints[name], None)]))
         self._fill_models()
-        for key, (_, popup, values) in self.options.items():
-            popup.selectItemAtIndex_(values.index(self.config[key]))
         for name, box in self.agent_checks.items():
-            box.setState_(int(name not in config["copilot_agents_off"]))
+            box.setState_(int(name not in config["cursor_agents_off"]))
         for name, well in self.agent_wells.items():
             if name in self.colors:
                 well.setColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(*self.colors[name], 1.0))
@@ -499,7 +475,7 @@ class SettingsWindow:
                 "The checks run in parallel, then Verification checks their findings against the code: only what it "
                 "signs off reaches you. Follow-up runs with them on a PR you commented on before: it checks whether "
                 "the author addressed each of your comments, and raises again the ones resolved without a fix. Each "
-                "uses its own AI credits. Untick one to skip it in the reviews that start "
+                "costs its own tokens. Untick one to skip it in the reviews that start "
                 "from now on. Click a colour to change how the comments a check found are marked in the review "
                 "window.", None)]))
         for name, (box, _) in self.checks.items():
@@ -509,24 +485,25 @@ class SettingsWindow:
         self._layout()
 
     def _fill_models(self):
-        self._fill_model_popup(self.model_popup, "copilot_model")
+        self._fill_model_popup(self.model_popup, "cursor_model")
         self.model_hint.setStringValue_(
-            "Used by the reviews and re-checks that start from now on, for the orchestrator and its agents. Copilot "
-            "default: the model set in Copilot CLI (/model). Long context is priced higher on the models that have it."
+            "Used by the reviews and re-checks that start from now on, for the orchestrator and its agents. Cursor "
+            "default: the model set in Cursor CLI. For a model's effort or context window, put its id with the "
+            "options in brackets, e.g. claude-opus-5[effort=high], as \"cursor_model\" in config.json."
         )
         self._fill_model_popup(self.explain_popup, "explain_model")
         self.explain_hint.setStringValue_(
-            "Explain, on a comment in the review window, runs Copilot with these, on AI credits within the monthly "
+            "Explain, on a comment in the review window, runs Cursor with this model, within the monthly "
             "budget, as reviews do, but without subagents. A different model from the reviews' gives a second "
             "opinion."
         )
 
     def _fill_model_popup(self, popup, name):
-        """The models Copilot offers, in the pop-up of config key name, with the one picked selected."""
+        """The models Cursor offers, in the pop-up of config key name, with the one picked selected."""
         default, models = self.models
         current = self.config.get(name)
-        entries = [(None, f"Copilot default ({default})" if default else "Copilot default"),
-                   ("auto", "Auto: Copilot picks"), ("-", None)]
+        entries = [(None, f"Cursor default ({default})" if default else "Cursor default"),
+                   ("auto", "Auto: Cursor picks"), ("-", None)]
         entries += [(model, model) for model in models if model != "auto"]
         if current and current not in [value for value, _ in entries]:
             entries.append((current, f"{current} (not available)"))  # not offered (any more): keep showing it
@@ -573,7 +550,7 @@ class SettingsWindow:
     def _remove(self, key):
         alert = NSAlert.alloc().init()
         alert.setMessageText_(f"Stop tracking {key}?")
-        alert.setInformativeText_("Its PRs leave the menu, and their Copilot reviews are deleted.")
+        alert.setInformativeText_("Its PRs leave the menu, and their Cursor reviews are deleted.")
         alert.addButtonWithTitle_("Stop tracking")
         alert.addButtonWithTitle_("Cancel")
         if alert.runModal() == NSAlertFirstButtonReturn:
@@ -584,7 +561,7 @@ class SettingsWindow:
         alert = NSAlert.alloc().init()
         alert.setMessageText_(f"Admins of {key}")
         alert.setInformativeText_("The tech lead and architects: GitHub logins, separated by commas or spaces. "
-                                  "Copilot doesn't ask them to get their own sign-off, and doesn't ask for one "
+                                  "Cursor doesn't ask them to get their own sign-off, and doesn't ask for one "
                                   "that an admin already gave on the PR.")
         field = NSTextField.textFieldWithString_(admins)
         field.setPlaceholderString_("alice, bob")
@@ -601,11 +578,6 @@ class SettingsWindow:
         self.actions.set_author_filter(AUTHOR_FILTERS[self.filter_popup.indexOfSelectedItem()][0])
         self._refresh()
 
-    def _pick_option(self, key):
-        _, popup, values = self.options[key]
-        self.actions.set_review_option(key, values[popup.indexOfSelectedItem()])
-        self._refresh()
-
     def _pick_explain_model(self):
         self.actions.set_model(self.model_values["explain_model"][self.explain_popup.indexOfSelectedItem()],
                                "explain_model")
@@ -616,7 +588,7 @@ class SettingsWindow:
         self.actions.set_agent_color(name, (rgb.redComponent(), rgb.greenComponent(), rgb.blueComponent()))
 
     def _pick_model(self):
-        self.actions.set_model(self.model_values["copilot_model"][self.model_popup.indexOfSelectedItem()])
+        self.actions.set_model(self.model_values["cursor_model"][self.model_popup.indexOfSelectedItem()])
         self._refresh()
 
     def _toggle_agent(self, name):
