@@ -30,9 +30,12 @@ import settings_view
 import stats_view
 import version
 from AppKit import (
+    NSAlert,
+    NSAlertFirstButtonReturn,
     NSApp,
     NSApplication,
     NSApplicationActivationPolicyAccessory,
+    NSApplicationActivationPolicyRegular,
     NSBackgroundColorAttributeName,
     NSAttributedString,
     NSBackingStoreBuffered,
@@ -48,6 +51,7 @@ from AppKit import (
     NSFont,
     NSFontAttributeName,
     NSFontManager,
+    NSEvent,
     NSEventModifierFlagCommand,
     NSEventModifierFlagControl,
     NSEventModifierFlagOption,
@@ -74,6 +78,7 @@ from AppKit import (
     NSPopUpButton,
     NSPasteboard,
     NSPasteboardTypeString,
+    NSScreen,
     NSScrollView,
     NSTextAlignmentCenter,
     NSTextAlignmentRight,
@@ -114,6 +119,7 @@ AUTOMATION_DEFAULTS = {"wait_minutes": 30, "review": False, "explain": False, "r
                        "approve": False}
 # the models reviews and explanations run on are "cursor_model" and "explain_model", missing for Cursor's default
 RETRY_SECONDS = 120
+ICON_CHECK_SECONDS = 5  # how often to look whether macOS shows the menu bar icon
 SUBMITTED_SECONDS = 10 * 60  # how long a review I submitted overrides GitHub's data that doesn't have it yet
 CLOCK_SKEW = 60  # between this Mac and GitHub
 STARTUP_GRACE = 5 * 60  # nothing automatic this soon after the app starts: time to see what's due
@@ -1854,7 +1860,7 @@ class PromptWindow:
                 note += "  ·  off in Settings: reviews don't run it"
             add(("\n\n" if i else "") + title + "\n", bold)
             add(note + "\n\n", small, NSColor.secondaryLabelColor())
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 add(f.read().rstrip() + "\n", mono)
         self.text.textStorage().setAttributedString_(text)
         self.text.scrollPoint_(NSMakePoint(0, 0))
@@ -2355,6 +2361,56 @@ def config_mtime():
         return None
 
 
+MENU_BAR_SETTINGS_URL = "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension"
+
+
+def icon_parked(icon_frame, screen_frames, notch_right_x):
+    """Whether a menu bar icon sits where macOS parks one it doesn't show: behind the notch, or off every screen.
+    Icon and screens are (x, y, width, height); notch_right_x is where the menu bar's right part starts, None without
+    a notch."""
+    x, y, w, h = icon_frame
+    if notch_right_x is not None and x < notch_right_x:
+        return True
+    return not any(sx < x + w and x < sx + sw and sy < y + h and y < sy + sh for sx, sy, sw, sh in screen_frames)
+
+
+def explain_hidden_icon():
+    """Tell the user why there is no icon: "settings" to open the Menu Bar settings, "menu" to show the menu, or None."""
+    alert = NSAlert.alloc().init()
+    alert.setMessageText_("PR Reviewer's icon is hidden")
+    alert.setInformativeText_(
+        "macOS isn't showing PR Reviewer in the menu bar. It keeps a new menu bar app off until you allow it: turn "
+        "on PR Reviewer under Allow in the Menu Bar in System Settings, and its icon appears. (When it's on already, "
+        "the menu bar is full: quit some menu bar apps.)\n\nUntil then, PR Reviewer has an icon in the Dock: click "
+        "it, or open PR Reviewer from Applications again, to get its menu at the pointer.")
+    for title in ("Open Menu Bar Settings", "Show the menu", "OK"):
+        alert.addButtonWithTitle_(title)
+    NSApp.activateIgnoringOtherApps_(True)
+    return ("settings", "menu", None)[alert.runModal() - NSAlertFirstButtonReturn]
+
+
+RUNNING_APP = None  # the app, for the delegate's reopen handler
+
+
+def _reopened(self, application, has_visible_windows):
+    """The app is opened again (Finder, Spotlight, the Dock) while it runs: it has no window, so show its menu."""
+    if RUNNING_APP is not None:
+        AppHelper.callAfter(RUNNING_APP.show_menu)
+    return False
+
+
+def _dock_menu(self, application):
+    """The menu of the Dock icon, which the app has while its menu bar icon is hidden: the app's own menu."""
+    return RUNNING_APP.menu._menu if RUNNING_APP is not None and RUNNING_APP.icon_hidden() else None
+
+
+rumps_delegate = rumps.rumps.NSApp
+objc.classAddMethods(rumps_delegate, [
+    objc.selector(_reopened, selector=b"applicationShouldHandleReopen:hasVisibleWindows:", signature=b"Z@:@Z"),
+    objc.selector(_dock_menu, selector=b"applicationDockMenu:", signature=b"@@:@"),
+])
+
+
 def install_edit_menu():
     """Give the app a main menu with an Edit menu. A menu bar app shows none, but without one ⌘C, ⌘V, ⌘X, ⌘A and ⌘Z
     do nothing in its text fields: AppKit finds those shortcuts through the main menu."""
@@ -2454,6 +2510,8 @@ class PRReviewerApp(rumps.App):
         self.automated_at = 0
         self.started_at = time.time()
         self.models = []  # what Cursor CLI offers, for Settings; fetched when Settings opens
+        self.models_loading = False
+        self.models_error = None
         self.windows = {}  # key -> ReviewWindow
         self.info = {}  # repo key -> {"prs": [summarize() dicts]} or {"error": text}
         self.custom_prs = {}  # key -> summarize() of a PR in state["custom"], once fetched
@@ -2473,6 +2531,8 @@ class PRReviewerApp(rumps.App):
         self.month_spent = 0.0
         self.stats_window = self.prompt_window = self.settings_window = self.past_window = None
         self.past_review_windows = {}  # session -> ReviewWindow
+        self.icon_was_hidden = False  # see _watch_icon
+        self.icon_explained = False
         self.timer = rumps.Timer(self.tick, 1)
         rumps.events.before_start.register(self._on_start)
 
@@ -2491,6 +2551,50 @@ class PRReviewerApp(rumps.App):
         self.timer.start()
         # keep ticking while the menu is open, so the countdown stays live
         NSRunLoop.currentRunLoop().addTimer_forMode_(self.timer._nstimer, NSRunLoopCommonModes)
+        global RUNNING_APP
+        RUNNING_APP = self
+        AppHelper.callLater(3, self._watch_icon)  # macOS has placed the icon by then
+
+    def icon_hidden(self):
+        """Whether macOS isn't showing the icon: it's off in System Settings (the first start of a new app) or the
+        menu bar is full. macOS parks such an icon, where it can't be seen."""
+        item = self._nsapp.nsstatusitem
+        window = item.button().window() if item is not None else None
+        screen = window.screen() if window is not None else None
+        if screen is None:
+            return False
+        area = screen.auxiliaryTopRightArea()  # empty on a screen without a notch
+        frame = window.frame()
+        return icon_parked(
+            (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height),
+            [(f.origin.x, f.origin.y, f.size.width, f.size.height) for f in (s.frame() for s in NSScreen.screens())],
+            area.origin.x if area.size.width else None,
+        )
+
+    def show_menu(self):
+        """Open the menu: from the icon, or at the pointer when the icon is hidden."""
+        if self.icon_hidden():
+            self.menu._menu.popUpMenuPositioningItem_atLocation_inView_(None, NSEvent.mouseLocation(), None)
+        else:
+            self._nsapp.nsstatusitem.button().performClick_(None)
+
+    def _watch_icon(self):
+        """A menu bar app that doesn't show looks like one that didn't start. While macOS hides the icon, the app has
+        a Dock icon instead (a click on it shows the menu), and says so once. The icon is looked at again every few
+        seconds, since quitting a menu bar app makes room for it."""
+        hidden = self.icon_hidden()
+        if hidden != self.icon_was_hidden:
+            self.icon_was_hidden = hidden
+            NSApplication.sharedApplication().setActivationPolicy_(
+                NSApplicationActivationPolicyRegular if hidden else NSApplicationActivationPolicyAccessory)
+        if hidden and not self.icon_explained:
+            self.icon_explained = True
+            choice = explain_hidden_icon()
+            if choice == "settings":
+                subprocess.Popen(["open", MENU_BAR_SETTINGS_URL])
+            elif choice == "menu":
+                self.show_menu()
+        AppHelper.callLater(ICON_CHECK_SECONDS, self._watch_icon)
 
     # config and state
 
@@ -3819,7 +3923,7 @@ class PRReviewerApp(rumps.App):
         # the ones on the PR already: the automatic steps leave them out too, with the window closed
         job["on_pr"] = [str(c["id"]) for c in result["comments"] if not any(c is d for d in fresh)]
         workdir = review_dir(key)
-        with open(os.path.join(workdir, "context", "diff.patch")) as f:
+        with open(os.path.join(workdir, "context", "diff.patch"), encoding="utf-8") as f:
             lines = cursor_review.commentable_lines(f.read())
         inline = [c for c in fresh if c["path"] and c["line"] in lines.get(c["path"], ())]
         transcript = next((p for p in (os.path.join(workdir, "session.md"), os.path.join(workdir, "cursor.log"))
@@ -4700,21 +4804,27 @@ class PRReviewerApp(rumps.App):
     def show_settings(self, _=None, focus=None):
         if self.settings_window is None:
             self.settings_window = settings_view.SettingsWindow(self)
+        fetch_models = not self.models_loading
+        self.models_loading = True
         self._update_settings(self._groups()[0])
         clip = (NSPasteboard.generalPasteboard().stringForType_(NSPasteboardTypeString) or "").strip()
         r = parse_repo(clip)
         new = r and repo_key(r).lower() not in {repo_key(x).lower() for x in self.repos}
         self.settings_window.show(suggest=clip if new else None, focus=focus)
-        threading.Thread(target=self._models_worker, daemon=True).start()
+        if fetch_models:
+            threading.Thread(target=self._models_worker, daemon=True).start()
 
     def _models_worker(self):
-        models = cursor_review.models()
-        AppHelper.callAfter(self._got_models, models)
+        try:
+            models = cursor_review.models()
+        except RuntimeError as error:
+            AppHelper.callAfter(self._got_models, [], str(error))
+        else:
+            AppHelper.callAfter(self._got_models, models, None)
 
-    def _got_models(self, models):
-        if models and models != self.models:
-            self.models = models
-            self._update_settings(self._groups()[0])
+    def _got_models(self, models, error):
+        self.models, self.models_error, self.models_loading = models, error, False
+        self._update_settings(self._groups()[0])
 
     def _update_settings(self, to_review):
         repos = []
@@ -4726,7 +4836,9 @@ class PRReviewerApp(rumps.App):
             repos.append((repo_key(r), detail, led_image(rgb), ", ".join(admins)))
         self.settings_window.update(self.config, repos, self.month_spent, self._budget_share(),
                                     (cursor_review.default_model(), self.models),
-                                    {f"prr-{source}": rgb for source, rgb in agent_colors(self.config).items()})
+                                    {f"prr-{source}": rgb for source, rgb in agent_colors(self.config).items()},
+                                    model_status="Loading models from Cursor CLI…" if self.models_loading
+                                    else self.models_error)
 
     # settings: each returns an error message, or None once it's saved
 

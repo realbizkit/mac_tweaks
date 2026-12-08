@@ -1,7 +1,9 @@
 """Reading Cursor's result and credits, and what gets posted to GitHub."""
 import http.client
 import json
+import os
 import subprocess
+import sys
 import time
 
 import pytest
@@ -244,14 +246,26 @@ def test_models_are_read_from_cursor_agents_list():
     assert cr.parse_models("No models available for this account.") == []
 
 
-def test_the_models_offered_leave_out_auto_and_none_without_a_sign_in(tmp_path, monkeypatch):
+def test_model_list_uses_the_saved_login_and_leaves_out_auto(tmp_path, monkeypatch):
     cli = tmp_path / "cursor-agent"
-    cli.write_text("#!/bin/sh\necho 'auto - Auto'\necho 'claude-opus-5 - Claude Opus 5'\n")
+    cli.write_text("""#!/bin/sh
+if [ "$1" != "models" ] || [ "${CURSOR_API_KEY+x}${CURSOR_AUTH_TOKEN+x}${GROK_BUILD_API_KEY+x}${CURSOR_CONFIG_DIR+x}" ]; then
+    exit 2
+fi
+echo 'auto - Auto'
+echo 'claude-opus-5 - Claude Opus 5'
+""")
     cli.chmod(0o755)
     monkeypatch.setattr(cr, "find_cli", lambda: str(cli))
+    for key in ("CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "GROK_BUILD_API_KEY", "CURSOR_CONFIG_DIR"):
+        monkeypatch.setenv(key, "from-shell")
     assert cr.models() == ["claude-opus-5"]
-    cli.write_text("#!/bin/sh\nexit 1\n")
-    assert cr.models() == []
+    cli.write_text("#!/bin/sh\necho 'Error: Authentication required.' >&2\nexit 1\n")
+    with pytest.raises(RuntimeError, match="Sign in with `cursor-agent login`"):
+        cr.models()
+    cli.write_text("#!/bin/sh\necho 'No models available for this account.'\n")
+    with pytest.raises(RuntimeError, match="no model list"):
+        cr.models()
 
 
 def test_default_model_is_the_one_in_cursors_config(tmp_path, monkeypatch):
@@ -276,6 +290,34 @@ def test_a_new_session_is_the_chat_cursor_creates(tmp_path, monkeypatch):
     cli.write_text("#!/bin/sh\necho 'Not logged in' >&2\nexit 1\n")
     with pytest.raises(RuntimeError, match="(?s)start a chat: Not logged in.*cursor-agent login"):
         cr.new_session()
+
+
+def test_chat_id_is_used_without_waiting_for_the_allocator_to_exit(tmp_path, monkeypatch):
+    chat_id = "0a1b2c3d-1111-2222-3333-444455556666"
+    cli = tmp_path / "cursor-agent"
+    cli.write_text('#!/bin/sh\nprintf "%s" "$$" > "$0.pid"\n'
+                   '/bin/dd if=/dev/zero bs=1024 count=128 1>&2 2>/dev/null\n'
+                   f'echo "{chat_id}"\nexec /bin/sleep 5\n')
+    cli.chmod(0o755)
+    monkeypatch.setattr(cr, "find_cli", lambda: str(cli))
+    monkeypatch.setattr(cr, "CHAT_START_TIMEOUT", 3)
+    before = time.monotonic()
+    assert NEW_SESSION() == chat_id
+    assert time.monotonic() - before < 3
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(cli.with_suffix(".pid").read_text()), 0)
+
+
+def test_chat_timeout_ignores_ids_in_diagnostics_and_reports_the_error(tmp_path, monkeypatch):
+    cli = tmp_path / "cursor-agent"
+    cli.write_text("#!/bin/sh\necho 'Connecting to Cursor' >&2\n"
+                   "echo '0a1b2c3d-1111-2222-3333-444455556666' >&2\n"
+                   "echo 'Request 0a1b2c3d-1111-2222-3333-444455556666 pending'\nexec /bin/sleep 5\n")
+    cli.chmod(0o755)
+    monkeypatch.setattr(cr, "find_cli", lambda: str(cli))
+    monkeypatch.setattr(cr, "CHAT_START_TIMEOUT", 1)
+    with pytest.raises(RuntimeError, match=r"timed out waiting for a chat ID \(1s\): Connecting to Cursor"):
+        NEW_SESSION()
 
 
 def test_the_email_is_the_first_address_in_about(tmp_path, monkeypatch):
@@ -380,6 +422,63 @@ def test_reviews_of_the_same_repo_can_prepare_at_once(tmp_path, monkeypatch):
     for thread in threads:
         thread.join()
     assert errors == []
+
+
+def test_review_text_under_an_ascii_locale(tmp_path):
+    # A Finder-launched bundle can default to ASCII. Use a fresh interpreter to set that default.
+    script = r"""
+import codecs
+import json
+import locale
+import sys
+from pathlib import Path
+import cursor_review as cr
+
+assert codecs.lookup(locale.getpreferredencoding(False)).name == "ascii"
+workdir = Path(sys.argv[1])
+key = "acme/web#7"
+body = "R\u00e9sum\u00e9 \u2014 \u2705"
+pr = {"title": "Small fix", "html_url": "https://github.com/acme/web/pull/7",
+      "base": {"ref": "main"}, "head": {"ref": "fix", "sha": "abc"}, "body": body}
+diff = "+++ b/a.txt\n@@ -0,0 +1 @@\n+" + body + "\n"
+issues = {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": []}}}}}
+cr.api = lambda method, *args, accept=None: issues if method == "POST" else diff if accept else pr
+cr.pr_threads = lambda *args: ("me", [])
+cr.existing_comments = lambda *args: []
+
+class CheckoutReached(Exception):
+    pass
+
+def no_remote_git(*args, **kwargs):
+    raise CheckoutReached
+
+cr.git = no_remote_git
+try:
+    cr.prepare(key, str(workdir), str(workdir / "clones"), "stub-token")
+except CheckoutReached:
+    pass  # Context is written before the first Git operation.
+else:
+    raise AssertionError("prepare did not reach checkout")
+
+context = (workdir / "context" / "pr.md").read_text(encoding="utf-8")
+assert "Base branch: main \u00b7 head branch: fix" in context and body in context
+assert cr.code_excerpts(str(workdir), None, None, [{"path": "a.txt", "line": 1}]) == {
+    ("a.txt", 1): [("+", 1, body)]}
+assert key in cr.review_prompt(key, "origin/main")
+(workdir / "result.json").write_text(json.dumps({"summary": body, "comments": []}, ensure_ascii=False),
+                                     encoding="utf-8")
+assert cr.read_result(str(workdir))["summary"] == body
+events = [{"type": "user", "message": {"content": body}}, {"type": "result", "result": body}]
+(workdir / cr.LOG).write_text("".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events),
+                              encoding="utf-8")
+assert cr.final_message(str(workdir)) == (body, None)
+cr.write_transcript(str(workdir))
+assert body in (workdir / cr.TRANSCRIPT).read_text(encoding="utf-8")
+"""
+    out = subprocess.run([sys.executable, "-X", "utf8=0", "-c", script, str(tmp_path)],
+                         cwd=cr.TOOL_DIR, env=dict(os.environ, LC_ALL="C", PYTHONCOERCECLOCALE="0"),
+                         capture_output=True, encoding="utf-8", timeout=30)
+    assert out.returncode == 0, out.stderr
 
 
 def test_prepare_checks_out_the_head_while_the_pull_ref_lags_behind(tmp_path, monkeypatch):

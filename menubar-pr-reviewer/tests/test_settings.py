@@ -130,3 +130,43 @@ def test_reviews_start_with_the_chosen_model_and_subagents(app, monkeypatch):
     job = app.state["reviews"][key(1)]
     assert job["model"] == "claude-opus-5" and "effort" not in job and "context" not in job
     assert job["verified"]  # only what verification signs off will reach me
+
+
+def test_both_model_dropdowns_recover_after_sign_in_and_save_separate_picks(app, monkeypatch):
+    settings = m.settings_view.SettingsWindow(app)
+    app.settings_window = settings
+    app.set_model("claude-opus-5", "explain_model")
+    monkeypatch.setattr(m.cursor_review, "default_model", lambda: "composer-2.5")
+    monkeypatch.setattr(settings, "show", lambda **kwargs: None)  # exercise AppKit controls without showing a window
+    outcomes = iter([RuntimeError("Sign in with `cursor-agent login`."), ["composer-2.5", "claude-opus-5"]])
+
+    def models():
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(m.cursor_review, "models", models)
+    app.show_settings()
+    assert "cursor-agent login" in settings.model_hint.stringValue()
+    assert "cursor-agent login" in settings.explain_hint.stringValue()
+    assert settings.model_popup.itemTitles() == ["Cursor default (composer-2.5)", "Auto: Cursor picks"]
+    assert settings.explain_popup.titleOfSelectedItem() == "claude-opus-5 (configured)"
+
+    app.show_settings()
+    for popup in (settings.model_popup, settings.explain_popup):
+        assert {"composer-2.5", "claude-opus-5"} <= set(popup.itemTitles())
+    assert settings.explain_popup.titleOfSelectedItem() == "claude-opus-5"
+    assert "cursor-agent login" not in settings.explain_hint.stringValue()
+    settings.model_popup.selectItemWithTitle_("claude-opus-5")
+    settings._pick_model()
+    settings.explain_popup.selectItemWithTitle_("composer-2.5")
+    settings._pick_explain_model()
+    config = m.load_config()
+    assert config["cursor_model"] == "claude-opus-5"
+    assert config["explain_model"] == "composer-2.5"
+
+    settings.model_popup.selectItemAtIndex_(0)  # Cursor default
+    settings._pick_model()
+    assert "cursor_model" not in m.load_config()
+    assert m.load_config()["explain_model"] == "composer-2.5"

@@ -45,7 +45,7 @@ def comment_markdown(comment, sources=None):
 
 def explain_prompt(key, comment, sources=None, rechecked=None):
     """rechecked: what Cursor's re-check that kept this comment answered, {"concern" or None, "reason"}."""
-    with open(PROMPT_PATH) as f:
+    with open(PROMPT_PATH, encoding="utf-8") as f:
         prompt = f.read()
     prompt = RECHECK_PART_RE.sub(lambda part: part.group(1) if rechecked else "", prompt)
     values = {"key": key, "comment": comment_markdown(comment, sources)}

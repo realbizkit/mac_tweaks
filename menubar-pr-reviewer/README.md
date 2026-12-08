@@ -34,7 +34,7 @@ Jump to: [Features](#features) · [Install](#install) · [Setup](#setup) · [Run
 - **Repo admins**: tell Cursor who a repo's tech lead and architects are, so it doesn't ask them for their own sign-off. [Repo admins](#repo-admins)
 - **No tags, no duplicates**: Cursor never @-mentions anyone, and leaves out comments already on the PR. [Rules every comment follows](#rules-every-comment-follows)
 - **Pick the checks and their colours**: switch checks off to save money; each has a colour in the review window. [Settings](#settings)
-- **Review model**: choose the Cursor model reviews run on. [Settings](#settings)
+- **Models**: pick separate models for reviews and explanations in **Settings…**. Both lists come from your signed-in Cursor CLI account. [Settings](#settings)
 - **Readable prompts**: **Prompts…** in **Settings…** shows exactly what Cursor is told. [Settings](#settings)
 
 ### Checking before you post
@@ -67,6 +67,7 @@ Jump to: [Features](#features) · [Install](#install) · [Setup](#setup) · [Run
 ### Installing and updating
 
 - **Installer**: a disk image on the releases page; drag the app to Applications and it runs without Python or a terminal. [Install](#install)
+- **Hidden icon help**: when macOS doesn't show the icon (a new menu bar app isn't allowed yet, or the bar is full), the app says so, opens the settings to allow it, and has a Dock icon with its menu meanwhile. [Install](#install)
 - **Versions and release notes**: every release has a version, shown in the menu, and notes listing what changed. [Install](#install)
 - **Build and install your own changes**: one script builds the app from the source and replaces the installed one. [Building and releasing](#building-and-releasing)
 
@@ -85,6 +86,8 @@ Needs macOS 14 or later (for the second line in menu items), on Apple silicon.
 4. Start **PR Reviewer** from Applications or Spotlight. Its glasses appear in the menu bar, and **Quit** in its menu stops it.
 5. Do the [setup](#setup) below, for Cursor CLI and GitHub.
 
+**No icon?** Newer macOS versions keep a menu bar app off until you allow it, and PR Reviewer then looks as if it didn't start (the same happens when the menu bar is full: macOS hides the icon behind the notch, the camera cut-out of a MacBook screen). A few seconds after the start, the app notices and says so. Its alert offers **Open Menu Bar Settings**: turn on **PR Reviewer** under **Allow in the Menu Bar**, and the icon appears by itself. Meanwhile the app has an icon in the Dock: click it (or open PR Reviewer from Applications again) to get its menu at the pointer, or right-click it for the menu. The Dock icon goes once the menu bar icon shows. The setting is only listed after the app was started from Applications or Finder: one started from a terminal counts for that terminal's app.
+
 To update, quit the app, then drag the new version over the old one. The settings, reviews and costs are kept in `~/Library/Application Support/menubar-pr-reviewer/` (see [Files and folders](#files-and-folders)), so they carry over. The version is in the menu, above **Quit**. Versions are numbered `major.minor.patch`; each release is tagged `pr-reviewer-v<version>`, with notes of what changed.
 
 ## Setup
@@ -102,6 +105,9 @@ The app uses Cursor CLI and the GitHub CLI, which you sign in to once.
    ```sh
    cursor-agent login
    ```
+
+   Use this browser sign-in even if you have a `CURSOR_API_KEY` in your shell. PR Reviewer uses the saved CLI login
+   for both its model lists and its runs. If the dropdowns ask you to sign in, reopen **Settings…** afterward.
 
 3. Install the GitHub CLI, unless you have it:
 
@@ -634,7 +640,7 @@ Cursor CLI reports the tokens a run used (they show in the statistics) but not w
 
 How the app uses it:
 
-- Each review, explanation and re-check runs in a chat of its own, which the app creates first (`cursor-agent create-chat`), so its model calls can be told from the rest.
+- Each review, explanation and re-check runs in a chat of its own, so its model calls can be told from the rest. The app starts the run as soon as `cursor-agent create-chat` prints the chat ID, even if that command doesn't exit.
 - The calls of a helper agent (subagent) may name a chat of their own. Such a call goes to the one run that was going on at that time; when several were, to none of them.
 - The API is hours behind, so a run's **cost is pending** until its events show up. The app asks every few minutes while a run that ended isn't settled, and takes a run as settled 90 minutes after it ended.
 - The monthly budget, the statistics and the rows show what's in by then. A run that isn't in yet counts as nothing, so the budget can be overshot.

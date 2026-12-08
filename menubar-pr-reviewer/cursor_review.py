@@ -8,6 +8,7 @@ import difflib
 import json
 import os
 import re
+import selectors
 import shutil
 import signal
 import subprocess
@@ -139,6 +140,8 @@ def find_cli():
 
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+CHAT_ID_LINE = re.compile(r"(?mi)^[ \t]*(?:created[ \t]+)?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})[ \t]*\r?\n")
+CHAT_START_TIMEOUT = 60
 
 
 def parse_models(text):
@@ -151,22 +154,41 @@ def parse_models(text):
     return found
 
 
+def login_cli_env():
+    """Use the saved Cursor CLI login, not credentials or a config override inherited from a shell."""
+    excluded = {"CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "GROK_BUILD_API_KEY", "GROK_BUILD_AUTH_TOKEN",
+                "CURSOR_CONFIG_DIR"}
+    return {key: value for key, value in os.environ.items() if key not in excluded}
+
+
 def models():
-    """The models Cursor CLI offers me (`cursor-agent models`); [] if it can't tell, e.g. when it isn't signed in."""
+    """Model IDs offered to the signed-in Cursor account, or an actionable Settings error."""
     cli = find_cli()
     if not cli:
-        return []
+        raise RuntimeError("Cursor CLI not found. Install it to load the model list.")
     try:
-        out = subprocess.run([cli, "models"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        out = subprocess.run([cli, "models"], env=login_cli_env(), capture_output=True, encoding="utf-8",
+                             errors="replace", timeout=30,
+                             stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Cursor CLI timed out loading models. Reopen Settings to retry.") from None
     except (OSError, subprocess.SubprocessError):
-        return []
-    return [m for m in parse_models(out.stdout) if m != "auto"] if out.returncode == 0 else []
+        raise RuntimeError("Couldn’t run Cursor CLI. Check the installation and reopen Settings.") from None
+    if out.returncode:
+        if login_hint(out.stderr + out.stdout):
+            raise RuntimeError("Sign in with `cursor-agent login` in Terminal, then reopen Settings. "
+                               "A terminal-only API key isn’t used by PR Reviewer.")
+        raise RuntimeError("Cursor CLI couldn’t load models. Run `cursor-agent models` in Terminal to check why.")
+    available = parse_models(out.stdout)
+    if not available:
+        raise RuntimeError("Cursor CLI returned no model list. Reopen Settings to retry.")
+    return [model for model in available if model != "auto"]
 
 
 def default_model():
     """The model Cursor CLI uses without --model: the one set in its config, or None."""
     try:
-        with open(CLI_CONFIG) as f:
+        with open(CLI_CONFIG, encoding="utf-8") as f:
             model = json.load(f).get("model")
     except (OSError, ValueError, AttributeError):
         return None
@@ -181,7 +203,8 @@ def email():
     if not cli:
         return None
     try:
-        out = subprocess.run([cli, "about", "--format", "json"], capture_output=True, text=True, timeout=30,
+        out = subprocess.run([cli, "about", "--format", "json"], env=login_cli_env(), capture_output=True,
+                             encoding="utf-8", timeout=30,
                              stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -195,21 +218,57 @@ def new_session():
     cli = find_cli()
     if not cli:
         raise RuntimeError("Cursor CLI not found; install it with `curl https://cursor.com/install -fsS | bash`")
+    stdout = stderr = b""
+    timed_out = False
     try:
-        out = subprocess.run([cli, "create-chat"], capture_output=True, text=True, timeout=60,
-                             stdin=subprocess.DEVNULL)
+        with subprocess.Popen([cli, "create-chat"], env=login_cli_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True) as proc:
+            try:
+                # Some CLI versions print the chat ID but never exit. Drain both pipes and use the ID immediately.
+                deadline = time.monotonic() + CHAT_START_TIMEOUT
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    selector.register(proc.stderr, selectors.EVENT_READ)
+                    while selector.get_map():
+                        remaining = deadline - time.monotonic()
+                        ready = selector.select(remaining) if remaining > 0 else []
+                        if not ready:
+                            timed_out = True
+                            break
+                        for key, _ in ready:
+                            chunk = os.read(key.fd, 4096)
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                            if key.fileobj is proc.stdout:
+                                stdout = (stdout + chunk)[-8192:]
+                                text = ANSI.sub("", stdout.decode("utf-8", errors="replace"))
+                                if found := CHAT_ID_LINE.search(text if chunk else text + "\n"):
+                                    return found.group(1)
+                            else:
+                                stderr = (stderr + chunk)[-8192:]
+            finally:
+                # This is just the allocator, not the review process. Kill its separate group before waiting;
+                # a CLI helper can keep the pipes open even after the allocator itself has exited.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    # macOS can return EPERM for a group whose last member just exited.
+                    if proc.poll() is None:
+                        proc.kill()
     except (OSError, subprocess.SubprocessError) as e:
         raise RuntimeError(f"Cursor CLI couldn't start a chat: {e}") from None
-    found = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", ANSI.sub("", out.stdout))
-    if out.returncode or not found:
-        raise RuntimeError("Cursor CLI couldn't start a chat: " + (ANSI.sub("", out.stderr or out.stdout).strip()[-300:]
-                                                                   or "no chat id") + login_hint(out.stdout + out.stderr))
-    return found.group(0)
+    detail = ANSI.sub("", (stderr or stdout).decode("utf-8", errors="replace")).strip()[-300:]
+    problem = f"timed out waiting for a chat ID ({CHAT_START_TIMEOUT:g}s)" if timed_out else "no chat ID"
+    if detail:
+        problem = f"{problem}: {detail}" if timed_out else detail
+    raise RuntimeError(f"Cursor CLI couldn't start a chat: {problem}" + login_hint(detail))
 
 
 def login_hint(text):
-    return "\n\nSign in with `cursor-agent login`." if re.search(r"not logged in|unauthenticated|log ?in", text,
-                                                                  re.I) else ""
+    return "\n\nSign in with `cursor-agent login`." if re.search(
+        r"not logged in|not authenticated|authentication required|unauthenticated|log ?in", text, re.I) else ""
 
 
 # --- GitHub ------------------------------------------------------------------
@@ -572,7 +631,7 @@ def file_excerpt(clone, head, path, line, before=4, after=3):
 def code_excerpts(workdir, clone, head, comments):
     """{(path, line): rows} for the comments on a line: the code they're about, as diff_excerpt gives it."""
     try:
-        with open(os.path.join(workdir, "context", "diff.patch")) as f:
+        with open(os.path.join(workdir, "context", "diff.patch"), encoding="utf-8") as f:
             diff = f.read()
     except OSError:
         diff = ""
@@ -593,7 +652,7 @@ def git(args, cwd=None, token=None):
         cmd += ["-c", "credential.helper=", "-c",
                 'credential.helper=!f() { echo username=x-access-token; echo "password=$PRR_GIT_TOKEN"; }; f']
         env["PRR_GIT_TOKEN"] = token
-    out = subprocess.run(cmd + args, cwd=cwd, env=env, capture_output=True, text=True, timeout=1800)
+    out = subprocess.run(cmd + args, cwd=cwd, env=env, capture_output=True, encoding="utf-8", timeout=1800)
     if out.returncode:
         raise RuntimeError(f"git {args[0]} failed: {out.stderr.strip()[-300:]}")
     return out.stdout
@@ -636,7 +695,8 @@ def prepare(key, workdir, clones_dir, token, admins=()):
     remove_checkout(workdir)
     with CLONE_LOCKS.setdefault(clone, threading.Lock()):  # setdefault is atomic
         partial = os.path.isdir(clone) and subprocess.run(
-            ["git", "config", "--get", "remote.origin.partialclonefilter"], cwd=clone, capture_output=True, text=True
+            ["git", "config", "--get", "remote.origin.partialclonefilter"], cwd=clone, capture_output=True,
+            encoding="utf-8",
         ).stdout.strip()
         if partial or not os.path.isdir(os.path.join(clone, ".git")):  # partial: git would fetch blobs in the sandbox
             shutil.rmtree(clone, ignore_errors=True)
@@ -739,7 +799,7 @@ def remove_checkout(workdir):
 def review_prompt(key, base, agents=None):
     """The prompt for a PR. agents: the subagents to run, None for all; the others' lines are left out, and so are
     the blocks between <!-- name --> and <!-- /name --> of the ones that are off. The markers never go in."""
-    with open(PROMPT_PATH) as f:
+    with open(PROMPT_PATH, encoding="utf-8") as f:
         lines = f.read().splitlines(keepends=True)
     off = set(SUBAGENTS) - set(SUBAGENTS if agents is None else agents)
     kept, skipping = [], None
@@ -790,7 +850,7 @@ def run_config(chat, workdir, output, server=None):
                     "readBoundary": "workspace"},
         "attribution": {"attributeCommitsToAgent": False, "attributePRsToAgent": False},
     }
-    with open(os.path.join(folder, "cli-config.json"), "w") as f:
+    with open(os.path.join(folder, "cli-config.json"), "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
     if os.path.exists(AUTH_FILE):  # the sign-in stays where it is; the run only reaches it through here
         os.symlink(AUTH_FILE, os.path.join(folder, "auth.json"))
@@ -826,7 +886,7 @@ def launch(prompt, workdir, files, chat, output, model=None, agents=True):
     reset_cursor_dir(workdir, agents)
     server = atlassian_server()
     config = run_config(chat, workdir, output, server)
-    env = git_env({k: v for k, v in os.environ.items() if k not in ("CURSOR_API_KEY", "CURSOR_CONFIG_DIR")})
+    env = git_env(login_cli_env())
     env["CURSOR_CONFIG_DIR"] = config
     if server:  # only this one of my MCP servers is approved for the folder, so only it loads
         subprocess.run([cli, "mcp", "enable", server], cwd=workdir, env=env, capture_output=True, timeout=60,
@@ -896,7 +956,7 @@ def reset_cursor_dir(workdir, agents):
 def mcp_servers(path=None):
     """{name: server} of the MCP servers in Cursor's config; {} when it can't be read."""
     try:
-        with open(path or MCP_CONFIG) as f:
+        with open(path or MCP_CONFIG, encoding="utf-8") as f:
             servers = json.load(f).get("mcpServers")
     except (OSError, ValueError, AttributeError):
         return {}
@@ -922,7 +982,7 @@ def mcp_status(workdir, server):
     None. Cursor's log has no status event for it, so this reads the tool calls and the errors."""
     status = None
     try:
-        with open(os.path.join(workdir, LOG), errors="ignore") as f:
+        with open(os.path.join(workdir, LOG), encoding="utf-8", errors="ignore") as f:
             for line in f:
                 if server.lower() not in line.lower():
                     continue
@@ -1007,7 +1067,7 @@ def note_followups(workdir, result, previous=None):
     context/previous-comments.json, which the run could have rewritten. Returns whether it changed anything."""
     if previous is None:
         try:
-            with open(os.path.join(workdir, "context", "previous-comments.json")) as f:
+            with open(os.path.join(workdir, "context", "previous-comments.json"), encoding="utf-8") as f:
                 previous = json.load(f)
         except (OSError, ValueError):
             return False
@@ -1061,7 +1121,7 @@ def recheck_dir(workdir, cid):
 def recheck_prompt(key, comment, concerns, output):
     """The prompt for a re-check of one comment, with the concerns of the explanation of it."""
     finding = {k: comment[k] for k in ("severity", "title", "path", "line", "body", "source")}
-    with open(RECHECK_PROMPT_PATH) as f:
+    with open(RECHECK_PROMPT_PATH, encoding="utf-8") as f:
         prompt = f.read()
     for name, value in {"key": key, "finding": json.dumps(dict(finding, id=0), indent=2), "concerns": concerns,
                         "output": output}.items():
@@ -1086,7 +1146,7 @@ def read_recheck(workdir, cid):
     question, "severity", "title", "body"}; raises RuntimeError with why there's none."""
     files = recheck_dir(workdir, cid)
     try:
-        with open(os.path.join(files, "verdict.json")) as f:
+        with open(os.path.join(files, "verdict.json"), encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
         error, said = why_no_result(files)
@@ -1143,8 +1203,8 @@ def started_as(pid, marker):
     if not pid or not marker:
         return False
     try:
-        out = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
-                             timeout=5)
+        out = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True,
+                             encoding="utf-8", timeout=5)
     except (OSError, subprocess.SubprocessError):
         return True  # can't tell: as before
     return marker in out.stdout
@@ -1177,7 +1237,7 @@ def read_result(workdir):
     if not os.path.isdir(workdir):
         raise RuntimeError(f"The review's files are gone: {workdir}")
     try:
-        with open(os.path.join(workdir, "result.json")) as f:
+        with open(os.path.join(workdir, "result.json"), encoding="utf-8") as f:
             result = json.load(f)
     except FileNotFoundError:
         error, said = why_no_result(workdir)
@@ -1280,11 +1340,11 @@ def save_result(workdir, result):
 
 
 def open_new(path):
-    """open(path, "w") for a file in a folder a sandboxed run can write in: what's there goes, and the file is
+    """Open a new UTF-8 file in a folder a sandboxed run can write in: what's there goes, and the file is
     created anew, never through a symlink left there, even one made in between."""
     if os.path.lexists(path):
         remove(path)
-    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "w")
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "w", encoding="utf-8")
 
 
 def severity(value):
@@ -1330,7 +1390,7 @@ def stream(files):
     """The events in a run's log, in order: Cursor's stream-json lines. Its other output (an error printed before the
     stream starts) is skipped here; see why_no_result()."""
     try:
-        with open(os.path.join(files, LOG), errors="ignore") as f:
+        with open(os.path.join(files, LOG), encoding="utf-8", errors="ignore") as f:
             for line in f:
                 try:
                     event = json.loads(line)
@@ -1357,7 +1417,7 @@ def why_no_result(workdir):
     error = said = None
     printed = []  # plain lines, as when Cursor can't start or isn't signed in, before the stream
     try:
-        with open(os.path.join(workdir, LOG), errors="ignore") as f:
+        with open(os.path.join(workdir, LOG), encoding="utf-8", errors="ignore") as f:
             for line in f:
                 try:
                     event = json.loads(line)
@@ -1506,7 +1566,7 @@ def push(key, workdir, head, comments, token, summary=None, approve=False):
     me, threads = pr_threads(key, token) if replies else (None, [])
     for c in replies:
         reply_in_thread(key, c["reply_to"], comment_text(c), token, threads, me)
-    with open(os.path.join(workdir, "context", "diff.patch")) as f:
+    with open(os.path.join(workdir, "context", "diff.patch"), encoding="utf-8") as f:
         lines = commentable_lines(f.read())
     inline = [c for c in comments if c["path"] and c["line"] in lines.get(c["path"], ())]
     general = [c for c in comments if c not in inline]
@@ -1541,5 +1601,6 @@ def approve(key, head, token):
 
 
 def write(path, text):
-    with open(path, "w") as f:
+    # Review files are UTF-8 even when the Finder-launched app's locale defaults to ASCII.
+    with open(path, "w", encoding="utf-8") as f:
         f.write(text)

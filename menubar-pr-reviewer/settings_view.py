@@ -140,7 +140,8 @@ class SettingsWindow:
         self.config = self.repos = None
         self.month_spent, self.budget_share = 0.0, None
         self.models = (None, [])  # (Cursor's default model or None, the models it offers)
-        self.model_values = {}  # per pop-up, per item: the model id, None for the default, "-" for a separator
+        self.model_status = None
+        self.model_entries = {}  # per pop-up: (model id, title), with None for the default and "-" for a separator
         self.colors = {}  # the checks' colours, {agent name: rgb}
         self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, self._width(), 400),
@@ -413,12 +414,13 @@ class SettingsWindow:
 
     # showing the config
 
-    def update(self, config, repos, month_spent, budget_share=None, models=(None, []), colors=None):
+    def update(self, config, repos, month_spent, budget_share=None, models=(None, []), colors=None, model_status=None):
         """repos: [(owner/repo, status line, LED image, admins comma-separated)]. budget_share: (percentage, rgb) of the budget used.
-        models: (the model Cursor uses by default or None, the models it offers).
+        models: (the model Cursor uses by default or None, the models it offers). model_status: loading or error text.
         colors: the checks' colours in the review window, {agent name: rgb}."""
         self.colors = colors or {}
         self.config, self.month_spent, self.budget_share, self.models = config, month_spent, budget_share, models
+        self.model_status = model_status
         if repos != self.repos:
             self.repos = repos
             self._fill_repos()
@@ -486,13 +488,13 @@ class SettingsWindow:
 
     def _fill_models(self):
         self._fill_model_popup(self.model_popup, "cursor_model")
-        self.model_hint.setStringValue_(
+        self.model_hint.setStringValue_(self.model_status or
             "Used by the reviews and re-checks that start from now on, for the orchestrator and its agents. Cursor "
             "default: the model set in Cursor CLI. For a model's effort or context window, put its id with the "
             "options in brackets, e.g. claude-opus-5[effort=high], as \"cursor_model\" in config.json."
         )
         self._fill_model_popup(self.explain_popup, "explain_model")
-        self.explain_hint.setStringValue_(
+        self.explain_hint.setStringValue_(self.model_status or
             "Explain, on a comment in the review window, runs Cursor with this model, within the monthly "
             "budget, as reviews do, but without subagents. A different model from the reviews' gives a second "
             "opinion."
@@ -503,20 +505,21 @@ class SettingsWindow:
         default, models = self.models
         current = self.config.get(name)
         entries = [(None, f"Cursor default ({default})" if default else "Cursor default"),
-                   ("auto", "Auto: Cursor picks"), ("-", None)]
-        entries += [(model, model) for model in models if model != "auto"]
+                   ("auto", "Auto: Cursor picks")]
+        if models or current not in (None, "auto"):
+            entries.append(("-", None))
+            entries += [(model, model) for model in models if model != "auto"]
         if current and current not in [value for value, _ in entries]:
-            entries.append((current, f"{current} (not available)"))  # not offered (any more): keep showing it
-        values = [value for value, _ in entries]
-        if values != self.model_values.get(name):
-            self.model_values[name] = values
+            entries.append((current, f"{current} (configured)"))  # may include custom model options
+        if entries != self.model_entries.get(name):
+            self.model_entries[name] = entries
             popup.removeAllItems()
             for value, title in entries:
                 if value == "-":
                     popup.menu().addItem_(NSMenuItem.separatorItem())
                 else:
                     popup.addItemWithTitle_(title)
-        popup.selectItemAtIndex_(values.index(current))
+        popup.selectItemAtIndex_(next(i for i, (value, _) in enumerate(entries) if value == current))
 
     # actions
 
@@ -579,16 +582,23 @@ class SettingsWindow:
         self._refresh()
 
     def _pick_explain_model(self):
-        self.actions.set_model(self.model_values["explain_model"][self.explain_popup.indexOfSelectedItem()],
-                               "explain_model")
-        self._refresh()
+        self._pick_popup_model(self.explain_popup, "explain_model")
 
     def _pick_color(self, name):
         rgb = self.agent_wells[name].color().colorUsingColorSpace_(NSColorSpace.sRGBColorSpace())
         self.actions.set_agent_color(name, (rgb.redComponent(), rgb.greenComponent(), rgb.blueComponent()))
 
     def _pick_model(self):
-        self.actions.set_model(self.model_values["cursor_model"][self.model_popup.indexOfSelectedItem()])
+        self._pick_popup_model(self.model_popup, "cursor_model")
+
+    def _pick_popup_model(self, popup, name):
+        index = popup.indexOfSelectedItem()
+        if index < 0:
+            return
+        model, title = self.model_entries[name][index]
+        if title is None:
+            return  # the separator isn't a model
+        self.actions.set_model(model, name)
         self._refresh()
 
     def _toggle_agent(self, name):
