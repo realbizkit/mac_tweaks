@@ -460,8 +460,9 @@ except CheckoutReached:
 else:
     raise AssertionError("prepare did not reach checkout")
 
-context = (workdir / "context" / "pr.md").read_text(encoding="utf-8")
-assert "Base branch: main \u00b7 head branch: fix" in context and body in context
+context = (workdir / "context" / "pr-text.md").read_text(encoding="utf-8")
+assert "Head branch: fix" in context and body in context
+assert "Base branch: main" in (workdir / "context" / "pr.md").read_text(encoding="utf-8")
 assert cr.code_excerpts(str(workdir), None, None, [{"path": "a.txt", "line": 1}]) == {
     ("a.txt", 1): [("+", 1, body)]}
 assert key in cr.review_prompt(key, "origin/main")

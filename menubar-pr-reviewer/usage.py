@@ -254,7 +254,7 @@ def overlay(events, path=None):
         return events
     out = []
     for e in events:
-        s = sessions.get(e.get("session")) if e.get("session") else None
+        s = sessions.get(e.get("session")) if e.get("harness", "cursor") == "cursor" and e.get("session") else None
         if s and s.get("cents") is not None:
             e = dict(e, credits=s["cents"] / 100, models=sorted(([m, c / 100] for m, c in (s.get("models") or {}).items()),
                                                                  key=lambda item: -item[1]),

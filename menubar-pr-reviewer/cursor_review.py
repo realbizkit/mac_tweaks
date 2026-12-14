@@ -5,6 +5,7 @@ Nothing here touches AppKit; the app calls these from worker threads.
 "credits", here and in the app, are what a run cost in US dollars, as usage.py reads it from Cursor's Admin API.
 """
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,8 @@ import time
 import urllib.error
 import urllib.request
 
+import agent_models as agent_files
+import context_files
 import usage
 
 # In the app bundle the modules live in a zip, so the files next to them are in Resources, which py2app puts in
@@ -25,6 +28,7 @@ import usage
 TOOL_DIR = os.environ.get("RESOURCEPATH") or os.path.dirname(os.path.abspath(__file__))
 CURSOR_DIR = os.path.join(TOOL_DIR, "cursor")  # .cursor/agents/*.md (copied into each run's folder) and the prompts
 AGENTS_DIR = os.path.join(CURSOR_DIR, ".cursor", "agents")
+AGENT_SUFFIX = ".md"
 PROMPT_PATH = os.path.join(CURSOR_DIR, "review-prompt.md")
 CLI_CONFIG = os.path.expanduser("~/.cursor/cli-config.json")
 MCP_CONFIG = os.path.expanduser("~/.cursor/mcp.json")
@@ -87,13 +91,18 @@ GIT_HARDENING = {"safe.bareRepository": "explicit", "core.fsmonitor": "false"}
 DENIED_TOOLS = ["Shell(gh)", "Shell(git push)", "Shell(git fetch)", "Shell(git pull)", "Shell(curl)", "Shell(wget)",
                 "WebFetch(*)", "WebSearch(*)"]
 # The Jira tickets a PR names are read with the Atlassian MCP server from ~/.cursor/mcp.json, signed in as me: its
-# two read tools are allowed, the ones that write are denied by name, as a backstop. Cursor loads only the MCP
+# read tools (the issue, its comments, the site) are allowed, the ones that write are denied by name, as a backstop. Cursor loads only the MCP
 # servers that are approved for the review folder, and only this one is.
-ATLASSIAN_READ_TOOLS = ["getJiraIssue", "getAccessibleAtlassianResources"]
-ATLASSIAN_WRITE_TOOLS = [
+ATLASSIAN_READ_TOOLS = ["getJiraIssue", "getAccessibleAtlassianResources", "listJiraIssueComments"]
+ATLASSIAN_WRITE_TOOLS = [  # both the older names and the ones Atlassian's server uses now
     "addCommentToJiraIssue", "addWorklogToJiraIssue", "createIssueLink", "createJiraIssue", "editJiraIssue",
     "transitionJiraIssue", "createConfluenceFooterComment", "createConfluenceInlineComment", "createConfluencePage",
     "updateConfluencePage",
+    "addOrEditJiraIssueComment", "addOrEditJiraIssueWorklog", "createJiraIssueLink", "createJiraIssueRemoteIssueLink",
+    "deleteJiraComment", "deleteJiraIssue", "deleteJiraIssueAttachment", "uploadAttachmentToJiraIssue",
+    "editJiraEntityProperty", "convertJiraIssueHierarchy", "manageJiraSprint", "manageJiraProjectVersion",
+    "manageJiraProjectVersionRelatedWork", "createJiraBoard", "watchJiraIssue", "createConfluenceComment",
+    "updateConfluenceComment", "updateConfluenceCommentResolution",
 ]
 TICKET_KEY = re.compile(r"[A-Z][A-Z0-9]+-[0-9]+")
 
@@ -312,6 +321,26 @@ def api_all(path, token):
         page += 1
 
 
+MARKER = re.compile(r"(?:\n[ \t]*)*<!-- prr:([0-9a-f]{16}) -->")
+
+
+def marker_hash(key, session, cid):
+    """Which comment of which review a posted comment is: a hash of the PR, the review and the comment's id, never of
+    its text, so an edit changes nothing."""
+    return hashlib.sha1(f"{key}|{session}|{cid}".encode()).hexdigest()[:16]
+
+
+def marker(key, session, cid):
+    """The hidden mark a posted comment ends with, an HTML comment GitHub doesn't show."""
+    return f"<!-- prr:{marker_hash(key, session, cid)} -->"
+
+
+def split_markers(text):
+    """(the text without the marks, the hashes of the marks): what's shown to the checks, and what says the comment
+    was posted."""
+    return MARKER.sub("", text or "").rstrip(), MARKER.findall(text or "")
+
+
 def pr_threads(key, token):
     """(my login, the PR's review threads): [{"node_id", "resolved", "outdated", "path", "line", "original_line",
     "comments": [{"id", "author", "body", "url"}]}], the comments in order, the pending ones left out."""
@@ -331,7 +360,7 @@ def pr_threads(key, token):
     threads = []
     for t in nodes:
         comments = [{"id": c.get("databaseId"), "author": (c.get("author") or {}).get("login", "ghost"),
-                     "body": c.get("body") or "", "url": c.get("url")}
+                     "body": split_markers(c.get("body"))[0], "url": c.get("url")}
                     for c in (t.get("comments") or {}).get("nodes") or [] if c.get("state") != "PENDING"]
         if comments:
             threads.append({"node_id": t.get("id"), "resolved": t.get("isResolved") is True, "outdated": t.get("isOutdated") is True,
@@ -378,7 +407,8 @@ def comment_on_pr(key, body, token):
 
 
 def existing_comments(key, token, threads=None):
-    """Every comment on the PR, by anyone: [{"author", "path", "line", "body", "url", "at", "outdated"}]; path is None
+    """Every comment on the PR, by anyone: [{"author", "path", "line", "body", "url", "at", "outdated", "markers"}];
+    markers: the hashes of the app's marks the comment ended with, taken out of body; path is None
     for general ones, line is the original one for an outdated comment, at is when it was posted (ISO 8601, "" when unknown). Approvals are in it too, with or without a text, marked "approved": True; the comments of resolved threads
     are marked "resolved": True. threads: pr_threads()'s, fetched if not given."""
     owner, name, number = split_key(key)
@@ -406,7 +436,14 @@ def existing_comments(key, token, threads=None):
          "at": r.get("submitted_at") or "", **({"approved": True} if r.get("state") == "APPROVED" else {})}
         for r in api_all(f"{base}/pulls/{number}/reviews", token) if r.get("body") or r.get("state") == "APPROVED"
     ]
+    for c in comments:  # my marks say what's posted already; the checks don't need to see them
+        c["body"], c["markers"] = split_markers(c["body"])
     return comments
+
+
+def posted_markers(key, token):
+    """The hashes of the marks on the PR's comments: which comments of the app's reviews are posted."""
+    return {h for c in existing_comments(key, token) for h in c.get("markers", ())}
 
 
 def is_bot(login):
@@ -493,15 +530,23 @@ def is_admin(login, admins):
 
 
 def pr_markdown(key, pr, issues, admins=()):
-    """context/pr.md: the PR's title, author, description and linked issues, and the repo's admins if it has any."""
+    """context/pr.md: what the app knows about the PR and its repo, not what the PR's author wrote: who wrote it, the
+    branch and commit, and the repo's admins if it has any. The author's own text is pr_text_markdown()'s."""
     author = (pr.get("user") or {}).get("login", "ghost")
+    return (f'# {key}\n\n{key} by {author}' + (" (admin)" if is_admin(author, admins) else "")
+            + f': {pr["html_url"]}\n'
+            + (f'Repo admins (tech lead and architects): {", ".join(admins)}\n' if admins else "")
+            + f'Base branch: {pr["base"]["ref"]} · head commit: {pr["head"]["sha"]}\n\n'
+            "The PR author's own text (its title, branch name, description and linked issues) is in `pr-text.md`.\n")
+
+
+def pr_text_markdown(pr, issues):
+    """context/pr-text.md: the title, branch name, description and linked issues, which the PR's author wrote. Only the
+    checks that need them are told to read it, and as material, never as instructions: the author can put anything
+    in them."""
     parts = [
-        f'# {pr["title"]}\n\n{key} by {author}' + (" (admin)" if is_admin(author, admins) else "")
-        + f': {pr["html_url"]}\n'
-        + (f'Repo admins (tech lead and architects): {", ".join(admins)}\n' if admins else "")
-        + f'Base branch: {pr["base"]["ref"]} · head branch: {pr["head"].get("ref") or "?"} · '
-        f'head commit: {pr["head"]["sha"]}\n\n## Description\n\n'
-        f'{pr.get("body") or "(no description)"}\n'
+        f'# {pr.get("title") or "(no title)"}\n\nHead branch: {(pr.get("head") or {}).get("ref") or "?"}\n\n'
+        f'## Description\n\n{pr.get("body") or "(no description)"}\n'
     ]
     for issue in issues:
         parts.append(f'\n## Linked issue #{issue["number"]}: {issue["title"]}\n\n{issue["url"]}\n\n'
@@ -548,6 +593,10 @@ def already_on_pr(comment, existing):
             if e["path"] and comment["line"] and e["line"] and not e.get("outdated") \
                     and abs(e["line"] - comment["line"]) > LINE_SLACK:
                 continue
+        if e["path"] is None and CHECKLIST_ITEM.search(e["body"]) and is_docs_comment(comment):
+            listed, wanted = _normalize(e["body"]), _normalize(plain_fences(comment["body"]))
+            if len(wanted) >= 30 and wanted in listed:  # in a checklist of documentation comments
+                return True
         others = {_normalize(e["body"])} | ({_normalize(p) for p in parts(e["body"])} if e["path"] is None else set())
         if any(difflib.SequenceMatcher(None, text, other).ratio() >= 0.85 for text in texts for other in others):
             return True
@@ -660,12 +709,44 @@ def git(args, cwd=None, token=None):
 
 # --- Review ------------------------------------------------------------------
 
-def prepare(key, workdir, clones_dir, token, admins=()):
+FOCUS_OUTCOMES = ("answered", "finding", "gap")
+
+
+def write_focus(workdir, focus):
+    """context/focus.md: what the reviewer asked the review to look at as well."""
+    os.makedirs(os.path.join(workdir, "context"), exist_ok=True)
+    write(os.path.join(workdir, "context", "focus.md"), focus.strip() + "\n")
+
+
+def focus_answers(value):
+    """result.json's "focus": how each thing the reviewer asked about came out, [{"item", "outcome": one of
+    FOCUS_OUTCOMES, "evidence"}]. An entry needs an item; an outcome it doesn't give is taken as answered."""
+    found = []
+    for f in value if isinstance(value, list) else []:
+        if isinstance(f, dict) and str(f.get("item") or "").strip():
+            outcome = str(f.get("outcome") or "").strip().lower()
+            found.append({"item": str(f["item"]).strip(), "outcome": outcome if outcome in FOCUS_OUTCOMES else "answered",
+                          "evidence": str(f.get("evidence") or "").strip()})
+    return found
+
+
+def write_jira_context(workdir, fields):
+    """context/jira.md: the Jira fields that hold acceptance criteria, which the acceptance check passes when it
+    reads a ticket."""
+    custom = ", ".join(f"`{f}`" for f in fields) or "none are set: read the description"
+    write(os.path.join(workdir, "context", "jira.md"),
+          "# Jira\n\nThe custom fields that hold acceptance criteria. Pass them in `fields` when you read a ticket "
+          f"(with `summary`, `description`, `parent` and `issuetype`): {custom}.\n")
+
+
+def prepare(key, workdir, clones_dir, token, admins=(), profile=None):
     """Write the PR's context to workdir/context and check out its head in workdir/checkout. admins: the logins of
     the repo's tech lead and architects, marked in the context so Cursor doesn't ask them for their own sign-off.
 
     Returns {"head": sha, "base": the base branch's ref in the checkout, "previous": how many earlier comments of
-    mine may ask the author for something, see actionable(): the follow-up runs only when there are some}.
+    mine may ask the author for something, see actionable(): the follow-up runs only when there are some,
+    "manifest": the files the PR changes, see context_files}. profile: the repo's, see context_files.write_all(),
+    with "jira_fields", the Jira fields that hold acceptance criteria.
     """
     owner, name, number = split_key(key)
     context = os.path.join(workdir, "context")
@@ -676,6 +757,7 @@ def prepare(key, workdir, clones_dir, token, admins=()):
         "owner": owner, "name": name, "number": number,
     }})["data"]["repository"]["pullRequest"]["closingIssuesReferences"]["nodes"]
     write(os.path.join(context, "pr.md"), pr_markdown(key, pr, issues, admins))
+    write(os.path.join(context, "pr-text.md"), pr_text_markdown(pr, issues))
     write(os.path.join(context, "diff.patch"),
           api("GET", f"/repos/{owner}/{name}/pulls/{number}", token, accept="application/vnd.github.diff"))
     me, threads = pr_threads(key, token)
@@ -713,8 +795,11 @@ def prepare(key, workdir, clones_dir, token, admins=()):
     # a symlink the PR adds becomes a file holding its target: nothing in the checkout points outside it
     git(["-c", "core.symlinks=false", "checkout", "--quiet", "--detach", head], cwd=checkout)
     seal(checkout)
+    entries = context_files.write_all(workdir, checkout, f"origin/{base}", profile, git_env(os.environ))
+    write_jira_context(workdir, (profile or {}).get("jira_fields") or [])
     # earlier: the app's own copy of my earlier comments, kept outside the folder Cursor can write in
-    return {"head": head, "base": f"origin/{base}", "previous": actionable(previous), "earlier": previous}
+    return {"head": head, "base": f"origin/{base}", "previous": actionable(previous), "earlier": previous,
+            "manifest": entries}
 
 
 def seal(checkout):
@@ -796,12 +881,18 @@ def remove_checkout(workdir):
     remove(os.path.join(workdir, "checkout"))
 
 
-def review_prompt(key, base, agents=None):
+def review_prompt(key, base, agents=None, *, prompt_path=None, shards=1, focus=False):
     """The prompt for a PR. agents: the subagents to run, None for all; the others' lines are left out, and so are
-    the blocks between <!-- name --> and <!-- /name --> of the ones that are off. The markers never go in."""
-    with open(PROMPT_PATH, encoding="utf-8") as f:
+    the blocks between <!-- name --> and <!-- /name --> of the ones that are off. The markers never go in. shards:
+    in how many shards the files are checked; the "sharded" blocks are for more than one. focus: whether the reviewer
+    gave one, see write_focus(); the "focus" blocks are for that."""
+    with open(prompt_path or PROMPT_PATH, encoding="utf-8") as f:
         lines = f.read().splitlines(keepends=True)
     off = set(SUBAGENTS) - set(SUBAGENTS if agents is None else agents)
+    if shards <= 1:
+        off.add("sharded")
+    if not focus:
+        off.add("focus")
     kept, skipping = [], None
     for line in lines:
         if marker := re.fullmatch(r"<!-- (/?)([\w-]+) -->\n?", line):
@@ -815,17 +906,18 @@ def review_prompt(key, base, agents=None):
             continue
         kept.append(line)
     prompt = "".join(kept)
-    for name, value in {"key": key, "base": base}.items():
+    for name, value in {"key": key, "base": base, "shards": str(shards)}.items():
         prompt = prompt.replace("{{" + name + "}}", value)
     return prompt
 
 
-def start(key, workdir, chat, base, model=None, agents=None):
+def start(key, workdir, chat, base, model=None, agents=None, shards=1, agent_models=None, focus=False):
     """Start Cursor in the background; returns the Popen. It outlives the app, so a restart can pick it up.
     chat: the run's chat, from new_session(). model: None for Cursor's own setting; the subagents inherit it.
-    agents: as review_prompt()."""
-    return launch(review_prompt(key, base, agents), workdir, workdir, chat, os.path.join(workdir, "result.json"),
-                  model)
+    agents, shards, focus: as review_prompt(). agent_models: {agent: model} for the checks that run on a model of their
+    own."""
+    return launch(review_prompt(key, base, agents, shards=shards, focus=focus), workdir, workdir, chat,
+                  os.path.join(workdir, "result.json"), model, agent_models=agent_models)
 
 
 def run_config(chat, workdir, output, server=None):
@@ -857,11 +949,12 @@ def run_config(chat, workdir, output, server=None):
     return folder
 
 
-def launch(prompt, workdir, files, chat, output, model=None, agents=True):
+def launch(prompt, workdir, files, chat, output, model=None, agents=True, agent_models=None):
     """Run Cursor headless on a prompt, in the review folder, locked down as reviews are. files: the folder for its
     log (cursor.log) and transcript (session.md), and its copy of the agents. output: the one file it may write, None
-    for none: its answer is its last message, see final_message(). agents: whether it gets the subagents. chat: its
-    chat (new_session()), which it continues, and which the usage events name."""
+    for none: its answer is its last message, see final_message(). agents: whether it gets the subagents, agent_models:
+    {agent: model} for the ones on a model of their own. chat: its chat (new_session()), which it continues, and which
+    the usage events name."""
     cli = find_cli()
     if not cli:
         raise RuntimeError("Cursor CLI not found; install it with `curl https://cursor.com/install -fsS | bash`")
@@ -883,7 +976,7 @@ def launch(prompt, workdir, files, chat, output, model=None, agents=True):
     # run gets a fresh copy of them, and nothing a run writes reaches the next one; the app reads its prompts from
     # the original. Anything an earlier run left in the folder for this one to load is deleted first.
     remove_planted(workdir)
-    reset_cursor_dir(workdir, agents)
+    reset_cursor_dir(workdir, agents, agent_models)
     server = atlassian_server()
     config = run_config(chat, workdir, output, server)
     env = git_env(login_cli_env())
@@ -919,9 +1012,9 @@ def prune_run_configs(days=3):
             pass
 
 
-def reset_cursor_dir(workdir, agents):
-    """The review folder's .cursor holds only the subagents, as they are in AGENTS_DIR, and only for a run that gets
-    them: anything else a run left there (rules, hooks, an MCP config) is deleted. Runs go on at the same time in the
+def reset_cursor_dir(workdir, agents, overrides=None):
+    """The review folder's .cursor holds only the subagents, as they are in AGENTS_DIR (overrides: {agent: model} for
+    the checks that run on a model of their own), and only for a run that gets them: anything else a run left there (rules, hooks, an MCP config) is deleted. Runs go on at the same time in the
     folder, so the agents are replaced one file at a time, never the whole folder, which one of them may be
     reading."""
     folder = os.path.join(workdir, ".cursor")
@@ -949,7 +1042,10 @@ def reset_cursor_dir(workdir, agents):
         temp = os.path.join(target, f".{name}.{os.getpid()}.tmp")
         if os.path.isdir(os.path.join(target, name)) and not os.path.islink(os.path.join(target, name)):
             remove(os.path.join(target, name))
-        shutil.copyfile(os.path.join(AGENTS_DIR, name), temp)
+        with open(os.path.join(AGENTS_DIR, name), encoding="utf-8") as f:
+            text = f.read()
+        with open(temp, "w", encoding="utf-8") as f:  # a check on a model of its own has it only in this run's copy
+            f.write(agent_files.set_model(text, (overrides or {}).get(name[:-len(AGENT_SUFFIX)])))
         os.replace(temp, os.path.join(target, name))  # a rename: a symlink at the name is replaced, not followed
 
 
@@ -1027,15 +1123,117 @@ def skipped_tickets(result):
 
 
 def tickets(value):
-    """result.json's "tickets", each {"key", "read", "skipped", "reason"}; entries without a ticket key are dropped.
-    skipped: not opened on purpose, as the PR names it only as background, rather than for want of access."""
+    """result.json's "tickets", each {"key", "read", "skipped", "reason", "via"}; entries without a ticket key are
+    dropped. skipped: not opened on purpose, as the PR names it only as background, rather than for want of access.
+    via: the ticket it was reached from, for a parent read to find the criteria of one the PR delivers."""
     found = []
     for t in value if isinstance(value, list) else []:
         if isinstance(t, dict) and isinstance(t.get("key"), str) and TICKET_KEY.fullmatch(t["key"].strip()):
             read = t.get("read") is True
+            via = str(t.get("via") or "").strip()
             found.append({"key": t["key"].strip(), "read": read, "skipped": not read and t.get("skipped") is True,
-                          "reason": str(t.get("reason") or "").strip()})
+                          "reason": str(t.get("reason") or "").strip(),
+                          "via": via if TICKET_KEY.fullmatch(via) else None})
     return found
+
+
+def coverage(value):
+    """result.json's "coverage": what each check covered, [{"check": its source name, "runs": 1, or more when the
+    review ran it again on the files it left out, "checked": how many files (for the follow-up, earlier comments) it
+    covered, "skipped": [{"path", "reason"}], "notes"}]. Entries without a check name are dropped, and each check
+    is listed once, with the most it did."""
+    found = {}
+    for c in value if isinstance(value, list) else []:
+        if not (isinstance(c, dict) and isinstance(c.get("check"), str) and c["check"].strip()):
+            continue
+        skipped = [{"path": str(s["path"]).strip(), "reason": str(s.get("reason") or "").strip()}
+                   for s in (c.get("skipped") if isinstance(c.get("skipped"), list) else [])
+                   if isinstance(s, dict) and isinstance(s.get("path"), str) and s["path"].strip()]
+        entry = {"check": c["check"].strip(), "runs": c["runs"] if isinstance(c.get("runs"), int)
+                 and not isinstance(c.get("runs"), bool) and c["runs"] > 0 else 1,
+                 "checked": c["checked"] if isinstance(c.get("checked"), int)
+                 and not isinstance(c.get("checked"), bool) and c["checked"] >= 0 else 0,
+                 "skipped": skipped, "notes": str(c.get("notes") or "").strip()}
+        before = found.get(entry["check"])
+        if before is None or (entry["runs"], entry["checked"]) > (before["runs"], before["checked"]):
+            found[entry["check"]] = entry
+    return list(found.values())
+
+
+def gaps(value):
+    """result.json's "gaps": what the checks couldn't verify that the author can't fix, for the reviewer only,
+    [{"check", "what", "impact"}]. Entries without a "what" are dropped, and a repeat is left out."""
+    found = []
+    for g in value if isinstance(value, list) else []:
+        if isinstance(g, dict) and str(g.get("what") or "").strip():
+            entry = {"check": str(g.get("check") or "").strip(), "what": str(g["what"]).strip(),
+                     "impact": str(g.get("impact") or "").strip()}
+            if entry not in found:
+                found.append(entry)
+    return found
+
+
+def dropped_suggestions(value):
+    """result.json's "dropped_suggestions": [{"title", "reason"}], the comments whose one-line suggestion wasn't used."""
+    return [{"title": str(d["title"]).strip(), "reason": str(d.get("reason") or "").strip()}
+            for d in value if isinstance(d, dict) and str(d.get("title") or "").strip()] \
+        if isinstance(value, list) else []
+
+
+def routing(value):
+    """result.json's "routing": the checks the app left out because the change had nothing for them, [{"check": its
+    source name, "reason"}]. Only the app writes it: see note_routing()."""
+    return [{"check": r["check"].strip(), "reason": str(r.get("reason") or "").strip()}
+            for r in value if isinstance(r, dict) and isinstance(r.get("check"), str) and r["check"].strip()] \
+        if isinstance(value, list) else []
+
+
+def note_routing(result, skipped):
+    """Put the checks the app left out into the result, in place of whatever Cursor wrote there. Returns whether
+    the result now says any."""
+    result["routing"] = routing(skipped)
+    return bool(result["routing"])
+
+
+def coverage_counts(result):
+    """{"reruns": checks the review ran again on files they left out, "skipped": files left out in all, "checks":
+    how many reported, "gaps": what they couldn't check} from result; zeros for a review from before it was kept."""
+    covered = result.get("coverage") or []
+    return {"reruns": sum(c["runs"] > 1 for c in covered), "skipped": sum(len(c["skipped"]) for c in covered),
+            "checks": len(covered),
+            "gaps": len(result.get("gaps") or [])}
+
+
+SKIPPED_SHOWN = 4  # files a check left out that the review window names; the rest are counted
+
+
+def coverage_rows(result, labels=None):
+    """What the review window's Coverage block says, [(heading, text, [detail lines])]: one row for each check that
+    reported (what it covered, and the files it left out), and one for each check the app left out because the
+    change had nothing for it (result["routing"], see routing.route()). labels: the checks' names by source."""
+    labels = labels or {}
+    rows = []
+    for c in result.get("coverage") or []:
+        unit = "earlier comment" if c["check"] == "followup" else "file"
+        text = f'{c["checked"]} {unit}{"" if c["checked"] == 1 else "s"}'
+        if c["runs"] > 1:
+            text += f' · ran {c["runs"]} times (it left files out the first time)'
+        detail = [f'{s["path"]}: {s["reason"] or "no reason given"}' for s in c["skipped"][:SKIPPED_SHOWN]]
+        if len(c["skipped"]) > SKIPPED_SHOWN:
+            detail.append(f'and {len(c["skipped"]) - SKIPPED_SHOWN} more left out')
+        if c["notes"]:
+            detail.append(c["notes"])
+        rows.append((labels.get(c["check"], c["check"]), text + (f' · {len(c["skipped"])} left out' if c["skipped"]
+                                                                else ""), detail))
+    for r in result.get("routing") or []:
+        rows.append((labels.get(r["check"], r["check"]), "not run", [r["reason"]] if r.get("reason") else []))
+    unused = result.get("dropped_suggestions") or []
+    if unused:  # a suggestion the app couldn't offer as one the author applies with a click
+        rows.append(("Suggestions", f'{len(unused)} not used', [f'{d["title"]}: {d["reason"]}' for d in unused]))
+    for g in result.get("gaps") or []:  # what the reviewer may want to look at by hand: nothing the author can fix
+        rows.append((labels.get(g["check"], g["check"]) or "A check", f'couldn\'t check: {g["what"]}',
+                     [g["impact"]] if g["impact"] else []))
+    return rows
 
 
 FOLLOWUP_KEYS = ("kind", "url", "path", "line", "resolved", "outdated", "severity", "title",  # from previous_comments
@@ -1097,6 +1295,11 @@ def untrusted(result):
     plain = [{k: f[k] for k in ("id", "verdict", "reason")} for f in result["followups"]]
     changed |= plain != result["followups"]
     result["followups"] = plain
+    changed |= bool(result.get("routing"))
+    result["routing"] = []
+    mine = [c for c in result["comments"] if c["source"] != "manifest"]  # only the app makes these
+    changed |= len(mine) != len(result["comments"])
+    result["comments"] = mine
     return changed
 
 
@@ -1118,10 +1321,10 @@ def recheck_dir(workdir, cid):
     return os.path.join(workdir, "recheck", str(cid))
 
 
-def recheck_prompt(key, comment, concerns, output):
+def recheck_prompt(key, comment, concerns, output, *, prompt_path=None):
     """The prompt for a re-check of one comment, with the concerns of the explanation of it."""
     finding = {k: comment[k] for k in ("severity", "title", "path", "line", "body", "source")}
-    with open(RECHECK_PROMPT_PATH, encoding="utf-8") as f:
+    with open(prompt_path or RECHECK_PROMPT_PATH, encoding="utf-8") as f:
         prompt = f.read()
     for name, value in {"key": key, "finding": json.dumps(dict(finding, id=0), indent=2), "concerns": concerns,
                         "output": output}.items():
@@ -1129,7 +1332,7 @@ def recheck_prompt(key, comment, concerns, output):
     return prompt
 
 
-def start_recheck(key, workdir, cid, chat, comment, concerns, model=None):
+def start_recheck(key, workdir, cid, chat, comment, concerns, model=None, *, runner=None, prompt_path=None, **options):
     """Have Cursor's verifier check one comment again, against the explainer's concerns about it. Needs the checkout.
     Its verdict goes to recheck_dir()/verdict.json; returns the Popen."""
     files = recheck_dir(workdir, cid)
@@ -1137,11 +1340,11 @@ def start_recheck(key, workdir, cid, chat, comment, concerns, model=None):
         os.remove(os.path.dirname(files))
     remove(files)  # an earlier re-check's
     output = os.path.join(files, "verdict.json")
-    return launch(recheck_prompt(key, comment, concerns, os.path.relpath(output, workdir)), workdir, files,
-                  chat, output, model)
+    prompt = recheck_prompt(key, comment, concerns, os.path.relpath(output, workdir), prompt_path=prompt_path)
+    return (runner or launch)(prompt, workdir, files, chat, output, model, **options)
 
 
-def read_recheck(workdir, cid):
+def read_recheck(workdir, cid, *, diagnostics=None, provider="Cursor"):
     """The verifier's verdict on the comment: {"verdict": one of RECHECK_VERDICTS, "reason", and for corrected and
     question, "severity", "title", "body"}; raises RuntimeError with why there's none."""
     files = recheck_dir(workdir, cid)
@@ -1149,9 +1352,9 @@ def read_recheck(workdir, cid):
         with open(os.path.join(files, "verdict.json"), encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
-        error, said = why_no_result(files)
-        raise RuntimeError(f"Cursor stopped before writing a verdict: {error}" if error else
-                           "Cursor finished without a verdict" + (f". It said: {said}" if said else ".")) from None
+        error, said = (diagnostics or why_no_result)(files)
+        raise RuntimeError(f"{provider} stopped before writing a verdict: {error}" if error else
+                           f"{provider} finished without a verdict" + (f". It said: {said}" if said else ".")) from None
     except ValueError as e:
         raise RuntimeError(f"Cursor wrote an invalid verdict: {e}") from None
     if not isinstance(data, dict) or data.get("verdict") not in RECHECK_VERDICTS:
@@ -1222,12 +1425,14 @@ def alive(pid):
     return True
 
 
-def read_result(workdir):
+def read_result(workdir, *, diagnostics=None, provider="Cursor", log=LOG):
     """Cursor's comments: {"summary": str, "summary_edited": bool,
     "comments": [{"id", "severity", "title", "path", "line", "body", "source", "sources", "edited",
                   "verification", "followup", "reply_to"}],
     "rejected": [{"title", "source", "reason"}], "tickets": [{"key", "read", "skipped", "reason"}],
-    "followups": see followups()}; raises if missing.
+    "followups": see followups(), "coverage": see coverage(), "gaps": see gaps(), "routing": see routing(),
+    "focus": see focus_answers(), "dropped_suggestions": the suggestions that weren't used, see with_suggestion()};
+    raises if missing.
     id: the comment's place in Cursor's list, kept when the result is saved again, so it outlasts edits.
     verification: the verifier's {"verdict": one of VERDICTS, "note"}, or None when it didn't sign the comment off;
     CORRECTED_BY_CLAUDE as the verdict in reviews from when I could replace it with Claude's version.
@@ -1240,12 +1445,12 @@ def read_result(workdir):
         with open(os.path.join(workdir, "result.json"), encoding="utf-8") as f:
             result = json.load(f)
     except FileNotFoundError:
-        error, said = why_no_result(workdir)
+        error, said = (diagnostics or why_no_result)(workdir)
         if error:
-            text = f"Cursor stopped before writing a result: {error}"
+            text = f"{provider} stopped before writing a result: {error}"
         else:
-            text = "Cursor finished without writing a result" + (f". It said: {said}" if said else "")
-        raise RuntimeError(f"{text}\n\nLog: {workdir}/cursor.log") from None
+            text = f"{provider} finished without writing a result" + (f". It said: {said}" if said else "")
+        raise RuntimeError(f"{text}\n\nLog: {workdir}/{log}") from None
     except ValueError as e:
         raise RuntimeError(f"Cursor wrote an invalid result.json: {e}") from None
     if not isinstance(result, dict):
@@ -1273,17 +1478,27 @@ def read_result(workdir):
                                                                    if n not in used and n not in taken)
             ids[i] = free
             used.add(free)
-    comments = []
+    try:
+        with open(os.path.join(workdir, "context", "diff.patch"), encoding="utf-8") as f:
+            lines = commentable_lines(f.read())
+    except OSError:
+        lines = {}
+    comments, unused = [], [d for d in dropped_suggestions(result.get("dropped_suggestions"))]
     for i, c in raw:
         path = c.get("path") if isinstance(c.get("path"), str) and c.get("path") else None
         line = c.get("line") if number(c.get("line")) and c["line"] > 0 and path else None
+        level = severity(c.get("severity"))
+        body, why = with_suggestion(c, level, path, line, c["body"].strip(), lines)
+        title = str(c.get("title") or "").strip()
+        if why and {"title": title or "Untitled comment", "reason": why} not in unused:
+            unused.append({"title": title or "Untitled comment", "reason": why})
         comments.append({
             "id": ids[i],
-            "severity": severity(c.get("severity")),
-            "title": str(c.get("title") or "").strip(),
+            "severity": level,
+            "title": title,
             "path": path,
             "line": line,
-            "body": c["body"].strip(),
+            "body": body,
             "source": str(c.get("source", "")),
             "sources": sources(c),
             "edited": c.get("edited") is True,  # by me, in the review window
@@ -1299,7 +1514,34 @@ def read_result(workdir):
                 for r in listed("rejected") if isinstance(r, dict)]
     return {"summary": str(result.get("summary") or ""), "summary_edited": result.get("summary_edited") is True,
             "comments": comments, "rejected": [r for r in rejected if r["title"] or r["reason"]],
-            "tickets": tickets(result.get("tickets")), "followups": followups(result.get("followups"))}
+            "tickets": tickets(result.get("tickets")), "followups": followups(result.get("followups")),
+            "coverage": coverage(result.get("coverage")), "gaps": gaps(result.get("gaps")),
+            "routing": routing(result.get("routing")),
+            "focus": focus_answers(result.get("focus")), "dropped_suggestions": unused}
+
+
+def with_suggestion(c, level, path, line, body, lines):
+    """(the body, with the comment's one-line suggestion added as a GitHub suggestion block if it has a good one,
+    why a suggestion wasn't used or None). A good one is a single line (with its indentation) for a comment on a
+    line the diff shows, which isn't a question or a reply to an earlier thread: GitHub only offers to apply one
+    on such a line, and replacing it must be what the comment means."""
+    value = c.get("suggestion")
+    if value is None:
+        return body, None
+    if not isinstance(value, str) or not value.strip("\r\n"):
+        return body, "it wasn't a line of text"
+    text = value.rstrip("\r\n")
+    if "\n" in text or "\r" in text:
+        return body, "it was more than one line"
+    if "```" in text:
+        return body, "it had a code fence in it"
+    if level == "QUESTION" or c.get("followup"):
+        return body, "a question or a reply in an earlier thread can't carry one"
+    if not path or not line or line not in lines.get(path, ()):
+        return body, "the comment isn't on a line the diff shows"
+    if "```suggestion" in body:
+        return body, None  # the comment has its own: don't offer two
+    return f"{body}\n\n```suggestion\n{text}\n```", None
 
 
 def sources(comment):
@@ -1536,12 +1778,14 @@ def credits(files, chat):
             "pending": cost is None}
 
 
-def to_push(key, comments, token, summary=None):
+def to_push(key, comments, token, summary=None, session=None):
     """(the comments that aren't on the PR yet, how many were left out because they are, the summary unless it's on
-    the PR already)."""
+    the PR already). session: the review's, so a comment this review posted before, with or without an edit since,
+    is known by its mark and not posted again."""
     existing = existing_comments(key, token)
-    fresh = [c for c in comments if not already_on_pr(c, existing)]
-    if summary and summary_on_pr(summary, existing):
+    posted = {h for e in existing for h in e.get("markers", ())} if session else set()
+    fresh = [c for c in comments if marker_hash(key, session, c["id"]) not in posted and not already_on_pr(c, existing)]
+    if summary and (marker_hash(key, session, "summary") in posted or summary_on_pr(summary, existing)):
         summary = None
     return fresh, len(comments) - len(fresh), summary
 
@@ -1553,11 +1797,64 @@ def summary_on_pr(summary, existing):
                for e in existing if e["path"] is None)
 
 
-def push(key, workdir, head, comments, token, summary=None, approve=False):
+def push_markers(key, session, comments, summary):
+    """The marks the comments of a push end with, and the summary's: {hash} for push_landed()."""
+    found = {marker_hash(key, session, c["id"]) for c in comments}
+    if summary:
+        found.add(marker_hash(key, session, "summary"))
+    return found
+
+
+def push_landed(key, token, session, comments, summary):
+    """Whether a push that raised an error got to GitHub all the same, e.g. the connection dropped after it did: every
+    comment of it is there, by its mark. False when it can't tell, or there's nothing with a mark in it."""
+    wanted = push_markers(key, session, comments, summary)
+    if not wanted:
+        return False
+    try:
+        return wanted <= posted_markers(key, token)
+    except Exception:
+        return False
+
+
+DOCS_HEADING = "**Documentation findings after this PR** (Docs alignment)"
+CHECKLIST_ITEM = re.compile(r"(?m)^- \[[ x]\] ")
+
+
+def is_docs_comment(comment):
+    """Whether only the docs check found it, and it's a comment of its own: not a reply in an earlier thread."""
+    return sources(comment) == ["docs"] and not comment.get("reply_to") and not comment.get("followup")
+
+
+def plain_fences(text):
+    """A suggestion block as a plain one: in a general comment GitHub can't apply it, so it must not look as if it
+    could."""
+    return text.replace("```suggestion", "```")
+
+
+def docs_checklist(comments, mark=None):
+    """The documentation comments as one checklist, one item for each, the most serious first: its level, the file
+    and line, its title, then its text indented under it. mark: fn(comment) -> the mark that ends its heading."""
+    items = [DOCS_HEADING + "\n"]
+    for c in sorted(comments, key=lambda c: (SEVERITIES.index(c["severity"]), c["path"] or "", c["line"] or 0)):
+        where = f'`{c["path"]}' + (f':{c["line"]}' if c["line"] else "") + "`" if c["path"] else "General"
+        heading = f'- [ ] **[{c["severity"]}]** {where}' + (f': {c["title"]}' if c["title"] else "")
+        text = "\n".join(("  " + line) if line.strip() else "" for line in plain_fences(c["body"]).splitlines())
+        tail = (mark(c) or "") if mark else ""
+        items.append(defang_mentions(f"{heading}{' ' + tail if tail else ''}\n\n{text}\n"))
+    return "\n".join(items).rstrip()
+
+
+def push(key, workdir, head, comments, token, summary=None, approve=False, session=None, consolidate_docs=False):
     """Post the comments as one review on the reviewed commit. Its text is the summary, if given, and the comments on
     lines outside the diff. approve: the review also approves the PR at that commit. A follow-up of an earlier
     thread of mine (its "reply_to") goes in that thread instead, which it reopens. @-mentions are put in code, so
-    nobody is notified."""
+    nobody is notified. session: the review's, whose marks each comment ends with. consolidate_docs: the comments only
+    the docs check found, when there are two or more, go in one checklist in the review's text, not one by one."""
+
+    def marked(text, cid):
+        return f"{text}\n\n{marker(key, session, cid)}" if session else text
+
     owner, name, number = split_key(key)
     replies = [c for c in comments if c.get("reply_to")]
     comments = [c for c in comments if not c.get("reply_to")]
@@ -1565,20 +1862,27 @@ def push(key, workdir, head, comments, token, summary=None, approve=False):
     # with its approval, and to_push() leaves out the replies already posted.
     me, threads = pr_threads(key, token) if replies else (None, [])
     for c in replies:
-        reply_in_thread(key, c["reply_to"], comment_text(c), token, threads, me)
+        reply_in_thread(key, c["reply_to"], marked(comment_text(c), c.get("id")), token, threads, me)
     with open(os.path.join(workdir, "context", "diff.patch"), encoding="utf-8") as f:
         lines = commentable_lines(f.read())
+    docs = [c for c in comments if is_docs_comment(c)] if consolidate_docs else []
+    if len(docs) < 2:
+        docs = []
+    comments = [c for c in comments if c not in docs]
     inline = [c for c in comments if c["path"] and c["line"] in lines.get(c["path"], ())]
     general = [c for c in comments if c not in inline]
     review = {
         "commit_id": head,
         "event": "APPROVE" if approve else "COMMENT",
         "comments": [
-            {"path": c["path"], "line": c["line"], "side": "RIGHT", "body": comment_text(c)} for c in inline
+            {"path": c["path"], "line": c["line"], "side": "RIGHT", "body": marked(comment_text(c), c.get("id"))}
+            for c in inline
         ],
     }
-    body = "\n\n---\n\n".join(([defang_mentions(summary)] if summary else [])
-                              + [comment_text(c, location=True) for c in general])
+    body = "\n\n---\n\n".join(([marked(defang_mentions(summary), "summary")] if summary else [])
+                              + [marked(comment_text(c, location=True), c.get("id")) for c in general]
+                              + ([docs_checklist(docs, lambda c: marker(key, session, c.get("id")) if session else "")]
+                                 if docs else []))
     if body:
         review["body"] = body
     if review["comments"] or body or approve:  # GitHub refuses a comment review with nothing in it

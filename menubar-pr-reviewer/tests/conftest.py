@@ -159,3 +159,26 @@ def write_explanation(workdir, cid, text, model="Claude Opus 5", events=None):
                   {"type": "result", "subtype": "success", "is_error": False, "result": text}]
     with open(os.path.join(files, "cursor.log"), "w") as f:
         f.writelines(json.dumps(e) + "\n" for e in events)
+
+
+def finish_review(app, monkeypatch, result, **job):
+    """A review whose Cursor exited after writing this result.json. job: more of the review's own fields. Returns
+    (the review as the app keeps it, the result as read back)."""
+    load(app, make_pr(1, ready_h=5))
+    app.state["reviews"][key(1)] = dict({"status": "running", "session": "s", "started": NOW, "pid": 1}, **job)
+    workdir = m.review_dir(key(1))
+    os.makedirs(workdir, exist_ok=True)
+    with open(os.path.join(workdir, "result.json"), "w") as f:
+        json.dump(result, f)
+    monkeypatch.setattr(m.cursor_review, "alive", lambda pid: False)
+    monkeypatch.setattr(m.cursor_review, "credits", lambda workdir, session: {"total": 1.0, "agents": []})
+    app._check_reviews()
+    return app.state["reviews"][key(1)], m.cursor_review.read_result(workdir)
+
+
+@pytest.fixture
+def config_path(tmp_path, monkeypatch):
+    """A scratch config.json, not written yet."""
+    path = tmp_path / "config.json"
+    monkeypatch.setattr(m, "CONFIG_PATH", str(path))
+    return path

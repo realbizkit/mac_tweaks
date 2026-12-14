@@ -18,6 +18,10 @@ LONG = 8  # steps shown in full; a longer trail keeps the first and the latest o
 AUTO_ROUNDS = 5  # re-checks the automatic loop runs on a comment; after that it's your turn
 
 
+def _name(provider):
+    return "Copilot" if provider == "copilot" else "Cursor"
+
+
 def steps(info):
     """The steps done so far, oldest first: {"who": "explainer", "verdict"}, {"who": "cursor", "outcome"} or
     {"who": "you"} (an edit). From info["steps"]; for an explanation and a re-check made before steps were kept,
@@ -29,7 +33,8 @@ def steps(info):
         found.append((info.get("finished") or 0, 0, {"who": EXPLAINER, "verdict": info.get("verdict")}))
     recheck = info.get("recheck") or {}
     if recheck.get("status") == "done":
-        found.append((recheck.get("finished") or 0, 1, {"who": "cursor", "outcome": recheck.get("outcome")}))
+        found.append((recheck.get("finished") or 0, 1, {"who": "cursor", "outcome": recheck.get("outcome"),
+                                                        "harness": recheck.get("harness")}))
     return [step for _, _, step in sorted(found, key=lambda f: f[:2])]
 
 
@@ -38,7 +43,8 @@ def label(step):
     if step["who"] in EXPLAINERS:
         return EXPLAINED.get(step.get("verdict"), EXPLAINED[None])
     if step["who"] == "cursor":
-        return CURSOR.get(step.get("outcome"), CURSOR["gone"])
+        text, tone = CURSOR.get(step.get("outcome"), CURSOR["gone"])
+        return text.replace("Cursor", _name(step.get("harness"))), tone
     return "you edited it", "plain"
 
 
@@ -51,7 +57,7 @@ def trail(info, edited=False, latest=False):
         found.insert(0, label({"who": "you"}))  # edited before steps were kept, or before the first explanation
     if latest:
         return found[-1:]
-    found.insert(0, ("Cursor", "plain"))
+    found.insert(0, (_name(info.get("review_harness")), "plain"))
     if len(found) > LONG:
         found = found[:1] + [("…", "gray")] + found[-(LONG - 2):]
     return found
@@ -68,9 +74,13 @@ def state(info, gone=False, past=False, edited=False):
     last = done[-1] if done else None
     recheck = info.get("recheck") or {}
     status, verdict = info.get("status"), info.get("verdict")
+    reviewer = _name(info.get("review_harness"))
+    rechecker = _name(recheck.get("harness"))
+    last_rechecker = _name(last.get("harness")) if last and last["who"] == "cursor" else reviewer
+    manual = _name(info.get("manual_harness"))
 
     def you(text, action, why, title=None, auto=True):
-        title = title or ("Re-check with Cursor" + (f" (round {rounds + 1})" if rounds else "")
+        title = title or (f"Re-check with {manual}" + (f" (round {rounds + 1})" if rounds else "")
                           if action == "recheck" else "Explain again")
         return {"kind": YOU, "text": text, "why": f"{why} Click {title}.", "action": action, "title": title,
                 "round": rounds + 1, "auto": auto}
@@ -80,7 +90,7 @@ def state(info, gone=False, past=False, edited=False):
                 "auto": False}
 
     if recheck.get("status") in ("preparing", "running"):
-        return other(BUSY, "Cursor re-checking…", "Cursor is checking the explainer's concerns against the code. "
+        return other(BUSY, f"{rechecker} re-checking…", f"{rechecker} is checking the explainer's concerns against the code. "
                      "Wait for its verdict: it keeps, corrects or drops the comment.")
     if status in ("preparing", "running"):
         return other(BUSY, "Explaining…", "The explainer is reading the PR and the code around this comment. Wait "
@@ -88,14 +98,14 @@ def state(info, gone=False, past=False, edited=False):
     if gone:
         dropped = last and last.get("outcome") == "dropped"
         return other(DONE, "dropped" if dropped else "gone",
-                     "Cursor dropped the comment: it won't be pushed." if dropped
+                     f"{last_rechecker} dropped the comment: it won't be pushed." if dropped
                      else "The comment is no longer in the review.")
     if status == "done" and not info.get("stale") and verdict == "correct":
         writer = next((s for s in reversed(done) if s["who"] not in EXPLAINERS), None)  # who wrote what it read
         mine = writer["who"] == "you" if writer else edited
         return other(DONE, "Explainer agrees with your edit" if mine else "both agree",
                      "The explainer agrees with your edit. Nothing left to do." if mine
-                     else "The explainer agrees with the comment as Cursor left it. Nothing left to do.")
+                     else f"The explainer agrees with the comment as {last_rechecker} left it. Nothing left to do.")
     if past:
         return other(None, "")
     if status is None:
@@ -104,16 +114,16 @@ def state(info, gone=False, past=False, edited=False):
         return you("the explanation failed", "explain", "The explanation failed: try it again.", auto=False)
     if info.get("stale"):
         if last and last["who"] == "cursor" and last.get("outcome") == "corrected":
-            return you("", "explain", "Cursor corrected the comment: have the explainer check the new text.")
+            return you("", "explain", f"{last_rechecker} corrected the comment: have the explainer check the new text.")
         return you("edited since the explanation", "explain", "You edited the comment after it was explained.")
     if not verdict:
         return you("no verdict", "explain", "The explanation ends without a verdict.", auto=False)
     # after the checks above: a re-check needs an explanation of the comment as it is now
     if recheck.get("status") == "failed" and (recheck.get("finished") or 0) >= (info.get("finished") or 0):
-        return you("the re-check failed", "recheck", "Cursor's re-check failed: try it again.", auto=False)
+        return you("the re-check failed", "recheck", f"{rechecker}'s re-check failed: try it again.", auto=False)
     if last and last["who"] == "cursor" and last.get("outcome") == "kept":
-        return you("", "explain", "Cursor kept the comment: have the explainer answer its reason.")
-    return you("", "recheck", "The explainer disagrees with the comment: have Cursor check its concerns.")
+        return you("", "explain", f"{last_rechecker} kept the comment: have the explainer answer its reason.")
+    return you("", "recheck", f"The explainer disagrees with the comment: have {manual} check its concerns.")
 
 
 def auto_step(st, explain=False, recheck=False):

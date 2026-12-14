@@ -5,7 +5,7 @@ Personal macOS customizations.
 - [menubar-timer](menubar-timer/) — countdown timer in the menu bar
 - [menubar-pr-watchlist](menubar-pr-watchlist/) — status LEDs for a watchlist of GitHub pull requests
 - [menubar-pr-idle](menubar-pr-idle/) — flags the open pull requests of GitHub repos that nobody has touched for a while
-- [menubar-pr-reviewer](menubar-pr-reviewer/) — new pull requests to review, with Cursor reviews you check before they are posted, and Cursor explaining their comments in plain words; keeps an eye on the ones you reviewed; installs from a [disk image on the releases page](https://github.com/realbizkit/mac_tweaks/releases?q=pr-reviewer)
+- [menubar-pr-reviewer](menubar-pr-reviewer/) — review pull requests with Copilot or Cursor, see explanations and costs, and check comments before they are posted; installs from a [disk image on the releases page](https://github.com/realbizkit/mac_tweaks/releases?q=pr-reviewer)
 - [menubar-claude-tap](menubar-claude-tap/) — shows what Claude Code sends to the Anthropic API and what it gets back, call by call
 
 ## Commands

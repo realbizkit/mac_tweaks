@@ -13,7 +13,7 @@ assert build.startswith(version.__version__), f"{build} isn't a build of {versio
 
 OPTIONS = {
     "iconfile": "packaging/PRReviewer.icns",
-    "resources": ["cursor"],  # the prompts and agents; cursor_review finds them through $RESOURCEPATH
+    "resources": ["cursor", "copilot"],  # both runners find their prompts and agents through $RESOURCEPATH
     "excludes": ["pytest", "tkinter", "unittest", "test", "pip", "setuptools", "wheel"],
     "plist": {
         "CFBundleName": "PR Reviewer",

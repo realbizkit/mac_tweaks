@@ -20,8 +20,15 @@ import objc
 import rumps
 
 import banner
+import agent_models
+import context_files
 import explainer
+import file_checks
+import routing
+import profile as repo_profiles
 import cursor_review
+import copilot_review
+import harness
 import usage
 import flow
 import history
@@ -115,6 +122,7 @@ from Foundation import NSURL, NSMakePoint, NSMakeRect, NSMakeSize, NSObject, NSR
 from PyObjCTools import AppHelper
 
 DEFAULT_POLL_MINUTES = 15
+JIRA_AC_FIELDS = ("customfield_12273", "customfield_12498")  # the Jira custom fields acceptance criteria are in
 AUTOMATION_DEFAULTS = {"wait_minutes": 30, "review": False, "explain": False, "recheck": False, "push": False,
                        "approve": False}
 # the models reviews and explanations run on are "cursor_model" and "explain_model", missing for Cursor's default
@@ -729,6 +737,8 @@ class ReviewWindow:
     SOURCES = {"acceptance": "Acceptance criteria", "docs": "Docs alignment", "code": "Technical correctness",
                "tests": "Test coverage", "simplicity": "Simplicity", "conventions": "Repo conventions",
                "followup": "Follow-up"}
+    APP_SOURCES = {file_checks.SOURCE: "File-list check"}  # comments the app makes itself: no subagent, no setting
+    APP_COLORS = {file_checks.SOURCE: GRAY}
     # the follow-up's verdicts on my earlier comments: (label, colour), in the order they're listed
     FOLLOWUPS = {"not-addressed": ("Not addressed", RED), "partly": ("Partly addressed", ORANGE),
                  "pushed-back": ("Author pushed back", AMBER), None: ("Not checked", GRAY),
@@ -839,7 +849,7 @@ class ReviewWindow:
         else:
             self._layout_right()
         x = 20
-        for title, action in (("Discard review", "discard"), ("Cursor session", "session")):
+        for title, action in (("Discard review", "discard"), (f"{harness.NAMES[harness.of(self.aic)]} session", "session")):
             if not actions.get(action):
                 continue
             button = self._button(title, action)
@@ -971,8 +981,11 @@ class ReviewWindow:
             for t in unread:
                 text.add(f'{t["key"]}: {t["reason"] or "no reason given"}\n', RichText().small, NSColor.systemRedColor())
             if any(t["reason"] == cursor_review.SIGN_IN for t in unread):
-                text.add("Run `cursor-agent mcp login <the Atlassian server's name>` in a terminal, then discard this "
-                         "review and review again.\n", RichText().small, NSColor.systemRedColor())
+                login = ("Use `/mcp auth atlassian` in PR Reviewer's Copilot CLI profile"
+                         if harness.of(aic) == "copilot"
+                         else "Run `cursor-agent mcp login <the Atlassian server's name>` in a terminal")
+                text.add(f"{login}, then discard this review and review again.\n", RichText().small,
+                         NSColor.systemRedColor())
             text.add(f'{"Its" if len(unread) == 1 else "Their"} acceptance criteria weren\'t checked.\n',
                      RichText().small, secondary)
             block(text, pad)
@@ -983,6 +996,19 @@ class ReviewWindow:
                                   secondary)
             for t in not_opened:
                 text.add(f'{t["key"]}: {t["reason"] or "no reason given"}\n', RichText().small, secondary)
+            block(text, pad)
+            y += 18
+        asked = self.result.get("focus") or []
+        if asked:  # what I asked the review to look at as well, and how each came out
+            text = RichText().add("You asked it to look at\n", RichText().bold)
+            marks = {"answered": ("answered", GREEN), "finding": ("see its comment", ORANGE), "gap": ("couldn't settle", AMBER)}
+            for i, f in enumerate(asked):
+                label, colour = marks[f["outcome"]]
+                text.add(("\n" if i else "") + f["item"], RichText().bold)
+                text.add("  ·  ", RichText().small, secondary)
+                text.add(label + "\n", RichText().small, color(colour))
+                if f["evidence"]:
+                    text.add(f["evidence"] + "\n", RichText().small, secondary)
             block(text, pad)
             y += 18
         if self.summary:
@@ -1130,21 +1156,36 @@ class ReviewWindow:
                 text.add(r["reason"] + "\n", RichText().small, secondary)
             block(text, pad)
 
+        covered = cursor_review.coverage_rows(self.result, dict(self.SOURCES, **self.APP_SOURCES))
+        if covered:  # what each check looked at, and what it left out: where a review can be thin
+            y += 18
+            text = RichText().add("Coverage\n", RichText().bold)
+            for i, (label, what, detail) in enumerate(covered):
+                text.add(("\n" if i else "") + label, RichText().bold)
+                text.add("  ·  " + what + "\n", RichText().small, secondary)
+                for line in detail:
+                    text.add(line + "\n", RichText().small, secondary)
+            block(text, pad)
+
         y += 18
         table = NSMutableParagraphStyle.alloc().init()  # the cost, in a column
         table.setTabStops_([NSTextTab.alloc().initWithTextAlignment_location_options_(NSTextAlignmentRight, 220, {})])
         credits = RichText().add("Cost\n", RichText().bold)
+        fmt = partial(harness.format_cost, harness.of(aic))
         for label, value in aic.get("models") or []:
-            credits.add(f"{label}\t{usage.money(value)}\n", style=table)
+            credits.add(f"{label}\t{fmt(value)}\n", style=table)
+        for label, value in aic.get("agents") or []:
+            credits.add(f"{label}\t{fmt(value)}\n", style=table)
         spent = self._spent()
-        followed = [(label, *spent[kind]) for kind, label in (("explain", "Explanations"), ("recheck", "Re-checks"))
-                    if spent.get(kind, [0])[0]]
+        followed = [(label, part[kind][0], harness.format_cost(provider, part[kind][1]))
+                    for provider, part in {harness.of(aic): spent, **spent.get("other", {})}.items()
+                    for kind, label in (("explain", "Explanations"), ("recheck", "Re-checks")) if part.get(kind, [0])[0]]
         if followed:  # the review's own total, then what settling its comments cost on top
-            credits.add(f'Review\t{usage.money(aic["total"])}\n', credits.bold, style=table)
+            credits.add(f'Review\t{fmt(aic["total"])}\n', credits.bold, style=table)
             for label, n, value in followed:
-                credits.add(f"{label} ({n})\t{usage.money(value)}\n", style=table)
-        credits.add(f'Total\t{usage.money(self._total())}', credits.bold, style=table)
-        if aic.get("pending") or spent.get("pending"):
+                credits.add(f"{label} ({n})\t{value}\n", style=table)
+        credits.add(f'Total\t{self._total_label()}', credits.bold, style=table)
+        if aic.get("pending") or spent.get("pending") or any(p.get("pending") for p in spent.get("other", {}).values()):
             credits.add("\nSome of it isn't in yet: Cursor's usage events come in hours after a run, and the total "
                         "grows as they do. It needs the admin API key (see the README).", credits.small, secondary)
         block(credits, pad)
@@ -1168,8 +1209,9 @@ class ReviewWindow:
         bold = NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold)
         for i, source in enumerate(sources):
             text.add(", " if i else "  ·  ", small, secondary)
-            rgb = self.colors.get(source)
-            text.add(self.SOURCES.get(source, source).replace(" ", "\u00a0"), bold if rgb else small,
+            rgb = self.colors.get(source) or self.APP_COLORS.get(source)
+            text.add(self.SOURCES.get(source, self.APP_SOURCES.get(source, source)).replace(" ", "\u00a0"),
+                     bold if rgb else small,
                      color(rgb) if rgb else secondary)
         return text
 
@@ -1392,7 +1434,7 @@ class ReviewWindow:
         if c is None:
             text = RichText().add("Click a comment to read its explanation, if it has one." if self.past else
                                   "Click a comment to have the explainer explain it: what's wrong, why it matters, how "
-                                  "the fix works, and why it was suggested. If it disagrees, Cursor re-checks it, "
+                                  "the fix works, and why it was suggested. If it disagrees, re-check the comment "
                                   "until both agree.", None, secondary)
             self.pane["text"].textStorage().setAttributedString_(text.text)
             self.pane["meta"].setStringValue_("")
@@ -1402,6 +1444,8 @@ class ReviewWindow:
         info = self.actions["explanation"](c)
         st = self._state(c, info)
         recheck = info["recheck"] or {}
+        rechecker = harness.NAMES[harness.of(recheck)]
+        manual = harness.NAMES[info.get("manual_harness", "cursor")]
         status = info["status"]
         busy_detail = recheck.get("meta", "") if recheck.get("status") in ("preparing", "running") else ""
         text = self._add_where(self._heading(c), c).add("\n")
@@ -1423,7 +1467,7 @@ class ReviewWindow:
         done = flow.steps(info)
         cursor_last = recheck.get("status") == "done" and done and done[-1]["who"] == "cursor"
         if recheck.get("status") == "failed" and st["action"] == "recheck" and st["text"]:
-            text.callout("Cursor's re-check failed: ", recheck["error"] or "no reason given", RED).add("\n")
+            text.callout(f"{rechecker}'s re-check failed: ", recheck["error"] or "no reason given", RED).add("\n")
         elif cursor_last:  # its answer is the latest word: on top, above the explanation it answered
             label = flow.label(done[-1])[0]
             text.callout(f"{label}: ", (recheck["reason"] or "no reason given") + f' ({recheck["meta"]})',
@@ -1437,7 +1481,7 @@ class ReviewWindow:
         elif status == "done":
             if info["stale"]:
                 corrected = done and done[-1]["who"] == "cursor" and done[-1].get("outcome") == "corrected"
-                text.add(("Cursor corrected the comment after this explanation." if corrected
+                text.add((f"{rechecker} corrected the comment after this explanation." if corrected
                           else "The comment was edited after this explanation.")
                          + ("" if self.past else " Click Explain again for one of the new text.") + "\n\n",
                          small, NSColor.systemOrangeColor())
@@ -1445,7 +1489,7 @@ class ReviewWindow:
                 text.add("This explanation doesn't end with a verdict (it may be from before they were added). "
                          "Click Explain again for one.\n\n", small, NSColor.systemOrangeColor())
             if cursor_last and not info["stale"]:
-                text.add("The explanation, which Cursor answered:\n\n", small, secondary)
+                text.add(f"The explanation, which {rechecker} answered:\n\n", small, secondary)
             concern = self._concern(info)
             if concern:  # the reason first, in the colour of its verdict
                 text.callout("Concern: ", concern[0], concern[1]).add("\n")
@@ -1454,18 +1498,18 @@ class ReviewWindow:
                 text.callout("Explainer's version: ", f'**[{correction["severity"]}] {correction["title"]}**\n\n'
                              + correction["body"], BLUE)
                 if st["action"] == "recheck":
-                    text.add("Re-check with Cursor gives Cursor this version too, to check and use what holds "
+                    text.add(f"Re-check with {manual} passes this version too, to check and use what holds "
                              "up.\n", small, secondary)
                 text.add("\n")
             text.markdown(info["text"])
         if recheck.get("status") == "done" and not cursor_last:  # an earlier round
-            text.add("\n\nEarlier, " + flow.label({"who": "cursor", "outcome": recheck["outcome"]})[0] + ": ",
+            text.add("\n\nEarlier, " + flow.label(dict(recheck, who="cursor"))[0] + ": ",
                      NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold), secondary)
             text.add(recheck["reason"] + f' ({recheck["meta"]})', small, secondary)
         if st["action"] == "recheck" and not self.past:
-            text.add("\n\nRe-check with Cursor has Cursor's Verification agent check the explainer's concerns, and "
-                     "its version if it wrote one, against the code, then keep, correct or drop the comment. It costs "
-                     "money, like a review.", small, secondary)
+            text.add(f"\n\nRe-check with {manual} has its Verification agent check the explainer's concerns, and "
+                     "its version if it wrote one, against the code, then keep, correct or drop the comment. "
+                     "It counts toward that harness's budget.", small, secondary)
         self.pane["text"].textStorage().setAttributedString_(text.text)
         if scroll:
             self.pane["text"].scrollPoint_(NSMakePoint(0, 0))
@@ -1508,7 +1552,7 @@ class ReviewWindow:
         self.step_error = None
         st = self._state(c, self.actions["explanation"](c))
         if st["action"] == "recheck" and any(d is c for i, d in enumerate(self.comments) if i in self.editing):
-            self.step_error = "Save or cancel your edit first: Cursor re-checks the comment as it is now."
+            self.step_error = "Save or cancel your edit first: a re-check uses the comment as it is now."
             NSBeep()
         elif st["action"] == "recheck":
             self.step_error = self.actions["recheck"](c)
@@ -1526,10 +1570,10 @@ class ReviewWindow:
         """What the explanations and re-checks cost: {"explain": [runs, dollars], "recheck": [...]}, or {}."""
         return self.actions["spent"]() if self.actions.get("spent") else {}
 
-    def _total(self):
-        """The review's cost with its explanations' and re-checks'."""
+    def _total_label(self):
         spent = self._spent()
-        return self.aic["total"] + sum(spent.get(kind, [0, 0.0])[1] for kind in ("explain", "recheck"))
+        total = self.aic["total"] + sum(spent.get(kind, [0, 0.0])[1] for kind in ("explain", "recheck"))
+        return cost_label(None, {**spent, "total": total, "harness": harness.of(self.aic)})
 
     def _subtitle(self):
         """The line under the PR's title."""
@@ -1540,7 +1584,7 @@ class ReviewWindow:
         tally = ""
         if self.actions.get("explanation") and self.comments:
             tally = flow.counts([self._state(c, self.actions["explanation"](c)) for c in self.comments])
-        return (f'by {self.pr["author"]} · {count} · {usage.money(self._total())} in total'
+        return (f'by {self.pr["author"]} · {count} · {self._total_label()} in total'
                 + (" · ⚠︎ new commits since this review" if self.stale else "") + (f" · {tally}" if tally else ""))
 
     def result_changed(self):
@@ -1605,7 +1649,7 @@ class ReviewWindow:
             c = self.comments[index]
             if not self._can_edit(c):  # Cursor's verdict on the old text would replace or drop it
                 self.explaining = c
-                self.step_error = "Cursor is re-checking this comment: save once its verdict is in."
+                self.step_error = "The verifier is re-checking this comment: save once its verdict is in."
                 NSBeep()
                 if self.pane is not None:
                     self._fill_pane(scroll=False)
@@ -1826,7 +1870,7 @@ class PromptWindow:
         close.setAutoresizingMask_(NSViewMinXMargin | NSViewMaxYMargin)
         view.addSubview_(close)
 
-    def update(self, agents):
+    def update(self, agents, provider="cursor"):
         """agents: the subagents reviews run; the others are marked off."""
         bold = NSFont.systemFontOfSize_weight_(14, NSFontWeightSemibold)
         small = NSFont.systemFontOfSize_(11)
@@ -1838,23 +1882,25 @@ class PromptWindow:
                 NSFontAttributeName: font, NSForegroundColorAttributeName: color or NSColor.labelColor(),
             }))
 
-        folder = cursor_review.AGENTS_DIR
-        sections = [("Review prompt", cursor_review.PROMPT_PATH, None)] + [
-            (cursor_review.AGENT_LABELS.get(name.removesuffix(".md"), name) + " subagent",
-             os.path.join(folder, name), name.removesuffix(".md"))
-            for name in sorted(os.listdir(folder)) if name.endswith(".md")
-        ] + [("Explain prompt", explainer.PROMPT_PATH, None),
-             ("Re-check prompt", cursor_review.RECHECK_PROMPT_PATH, None)]
+        runner = harness.RUNNERS[provider]
+        folder, suffix = runner.AGENTS_DIR, runner.AGENT_SUFFIX
+        explain_path = copilot_review.EXPLAIN_PROMPT_PATH if provider == "copilot" else explainer.PROMPT_PATH
+        self.window.setTitle_(f"{harness.NAMES[provider]} prompts")
+        sections = [("Review prompt", runner.PROMPT_PATH, None)] + [
+            (cursor_review.AGENT_LABELS.get(name.removesuffix(suffix), name) + " subagent",
+             os.path.join(folder, name), name.removesuffix(suffix))
+            for name in sorted(os.listdir(folder)) if name.endswith(suffix)
+        ] + [("Explain prompt", explain_path, None), ("Re-check prompt", runner.RECHECK_PROMPT_PATH, None)]
         for i, (title, path, agent) in enumerate(sections):
             note = os.path.relpath(path, cursor_review.TOOL_DIR)
-            if path == cursor_review.PROMPT_PATH:
+            if path == runner.PROMPT_PATH:
                 note += ("  ·  {{key}} and {{base}} are filled in for each PR, and the lines of subagents that are "
                          "off in Settings are left out")
-            elif path == explainer.PROMPT_PATH:
+            elif path == explain_path:
                 note += ("  ·  for Explain in the review window; {{key}} and {{comment}} are filled in for each "
-                         "comment, and the {{#recheck}} part only goes in once Cursor's re-check kept the comment")
-            elif path == cursor_review.RECHECK_PROMPT_PATH:
-                note += ("  ·  for Re-check with Cursor in the review window; the comment and its explanation "
+                         "comment, and the {{#recheck}} part only goes in once a re-check kept the comment")
+            elif path == runner.RECHECK_PROMPT_PATH:
+                note += ("  ·  for Re-check in the review window; the comment and its explanation "
                          "are filled in")
             elif agent not in agents:
                 note += "  ·  off in Settings: reviews don't run it"
@@ -2055,6 +2101,16 @@ def parse_pr(text):
     return match and f"{match.group(1)}/{match.group(2)}#{int(match.group(3))}"
 
 
+def split_focus(text):
+    """(the PR, what to look at as well or None) from "owner/repo#123 the retry path"; (None, None) when it doesn't
+    start with a PR."""
+    text = text.strip()
+    first, _, rest = text.partition(" ")
+    if not parse_pr(first):
+        return parse_pr(text), None
+    return parse_pr(first), rest.strip() or None
+
+
 def parse_logins(text):
     """GitHub logins separated by commas or whitespace, with or without @."""
     return list(dict.fromkeys(login.lstrip("@") for login in re.split(r"[\s,]+", text) if login.lstrip("@")))
@@ -2107,6 +2163,19 @@ def author_ok(author, config):
 def find_repo(repos, key):
     """The tracked repo "owner/repo" (any case), or None."""
     return next((r for r in repos if repo_key(r).lower() == key.lower()), None)
+
+
+def repo_profile(config, key):
+    """The review profile of the repo of "owner/repo#123", see profile.py; {} if it has none or isn't tracked."""
+    return (find_repo(config["repos"], key.split("#")[0]) or {}).get("profile") or {}
+
+
+def review_profile(config, key):
+    """What a review of this PR's repo is told, see profile.py, with the Jira fields that hold acceptance criteria:
+    the repo's own, else the config's."""
+    profile = dict(repo_profile(config, key))
+    profile["jira_fields"] = profile.get("jira_fields") or list(config.get("jira_ac_fields") or [])
+    return profile
 
 
 def repo_admins(config, key):
@@ -2261,6 +2330,7 @@ def load_config():
         admins = r.get("admins", [])
         if not (isinstance(admins, list) and all(isinstance(a, str) for a in admins)):
             raise ValueError(f'"admins" of {repo_key(r)} must be a list of GitHub logins')
+        repo_profiles.validate(r.get("profile"), repo_key(r))
     for name in ("allow", "block"):
         logins = config.setdefault(name, [])
         if not (isinstance(logins, list) and all(isinstance(a, str) for a in logins)):
@@ -2270,12 +2340,24 @@ def load_config():
         return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) \
             and value >= minimum
 
-    budget = config.get("monthly_budget_usd")
-    if budget is not None and not (number(budget, 0) and budget > 0):
-        del config["monthly_budget_usd"]  # US dollars per calendar month; no limit without it
-    for name in ("monthly_budget", "copilot_max_ai_credits", "copilot_model", "copilot_effort", "copilot_context",
-                 "explain_effort", "explain_context"):
-        config.pop(name, None)  # from when the reviews ran on Copilot: AI credits, its models, effort and context
+    if harness.selected(config) not in tuple(harness.NAMES):
+        raise ValueError('"harness" must be "copilot" or "cursor"')
+    for name in harness.BUDGET_KEYS.values():
+        if (budget := config.get(name)) is not None and not (number(budget, 0) and budget > 0):
+            config.pop(name)
+    if (cap := config.get("copilot_max_ai_credits")) is not None:
+        if not number(cap, 0):
+            raise ValueError('"copilot_max_ai_credits" must be a non-negative number')
+        config["copilot_max_ai_credits"] = max(30, cap)
+    legacy_keys = ("copilot_effort", "copilot_context", "copilot_model", "copilot_agents_off",
+                   "explain_effort", "explain_context", "monthly_budget")
+    if "harness" not in config and any(k in config for k in legacy_keys) \
+            and "cursor_model" not in config and "monthly_budget_usd" not in config and "cursor_agents_off" not in config:
+        if "explain_model" in config:
+            config.setdefault("copilot_explain_model", config.pop("explain_model"))
+    for name, (choices, _) in harness.COPILOT_CHOICES.items():
+        if name in config and config[name] not in choices:
+            config.pop(name)
     email = config.get("cursor_email")  # the address the Admin API's usage events are by; found when missing
     if not (isinstance(email, str) and "@" in email):
         config.pop("cursor_email", None)
@@ -2291,7 +2373,7 @@ def load_config():
     # an automatic push needs the comments settled first: explained, and re-checked where the explainer disagrees
     automation["push"] = automation["push"] and automation["explain"] and automation["recheck"]
     config["automation"] = automation
-    for name in ("cursor_model", "explain_model"):
+    for name in (name for pair in harness.MODEL_KEYS.values() for name in pair):
         model = config.get(name)
         if not (isinstance(model, str) and model.strip()):
             config.pop(name, None)  # Cursor's default
@@ -2311,6 +2393,17 @@ def load_config():
     off = config.get("cursor_agents_off")
     off = [a for a in cursor_review.SUBAGENTS if a in off] if isinstance(off, list) else []
     config["cursor_agents_off"] = off if not set(cursor_review.CHECKERS) <= set(off) else []
+    for name in harness.AGENT_MODEL_KEYS.values():  # checks that run on a model of their own, not the review's
+        config[name] = agent_models.clean(config.get(name), cursor_review.SUBAGENTS)
+    fields = config.get("jira_ac_fields", JIRA_AC_FIELDS)  # where acceptance criteria are, unless a repo's profile says
+    config["jira_ac_fields"] = [f.strip() for f in fields if isinstance(f, str) and repo_profiles.JIRA_FIELD.fullmatch(
+        f.strip())] if isinstance(fields, list) else list(JIRA_AC_FIELDS)
+    config["consolidate_docs"] = config.get("consolidate_docs") is True  # off unless switched on in config.json
+    config["route_checks"] = config.get("route_checks") is not False  # on unless switched off in config.json
+    for name, default in (("shard_files", routing.SHARD_FILES), ("shard_lines", routing.SHARD_LINES),
+                          ("confirm_launches", routing.CONFIRM_LAUNCHES)):
+        value = config.get(name)  # how big a change is before it's checked in shards, and how big a review before it asks
+        config[name] = value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else default
     return config
 
 
@@ -2444,6 +2537,9 @@ def review_credits(job):
     "pending": whether Cursor's usage events don't show it yet}, from the ledger, else what the review ended with."""
     chat = job.get("chat")
     snapshot = job.get("credits") or {}
+    if harness.of(job) == "copilot":
+        return dict(snapshot, harness="copilot", total=snapshot.get("total") or 0.0,
+                    agents=snapshot.get("agents") or [], models=snapshot.get("models") or [])
     cost = cursor_review.credits_so_far(chat) if chat else None
     return {"total": cost if cost is not None else snapshot.get("total") or 0.0, "agents": [],
             "tokens": (usage.tokens(chat) if chat else 0) or snapshot.get("tokens") or 0,
@@ -2452,11 +2548,31 @@ def review_credits(job):
             "pending": bool(chat) and cost is None}
 
 
+def run_cost_label(run):
+    cost = None
+    if harness.of(run) == "copilot" and run.get("status") not in ("preparing", "running"):
+        snapshot = run.get("credits")
+        cost = snapshot.get("total") if isinstance(snapshot, dict) else snapshot
+    if cost is None:
+        cost = harness.live_cost(run)
+    return harness.format_cost(harness.of(run), cost) if cost is not None else "cost pending"
+
+
+def read_review(workdir, job):
+    if harness.of(job) == "copilot":
+        return cursor_review.read_result(workdir, diagnostics=copilot_review.why_no_result,
+                                         provider="Copilot", log=copilot_review.LOG)
+    return cursor_review.read_result(workdir)
+
+
 def cost_label(chat, spent=None):
     """What a run, or a review's spending(), cost as text: "$0.42", or "cost pending" while Cursor's usage events
     don't show it yet, which takes hours."""
     if spent is not None:
-        return usage.money(spent["total"]) if spent["total"] or not spent.get("pending") else "cost pending"
+        totals = {harness.of(spent): spent, **spent.get("other", {})}
+        return " + ".join(harness.format_cost(provider, part["total"])
+                          if part["total"] or not part.get("pending") else "cost pending"
+                          for provider, part in totals.items())
     cost = cursor_review.credits_so_far(chat) if chat else None
     return usage.money(cost) if cost is not None else "cost pending"
 
@@ -2478,18 +2594,24 @@ class PRReviewerApp(rumps.App):
         self.config_mtime = config_mtime()
         usage.PATH = usage_path()
         cursor_review.RUN_CONFIG_ROOT = run_config_dir()
+        copilot_review.APP_HOME = os.path.join(os.path.dirname(CONFIG_PATH), "copilot-cli")
         cursor_review.prune_run_configs()
         self.usage_syncing = False
         self.usage_synced_at = 0.0
         self.usage_error = None  # why the last poll of the admin API failed, if it did
         self.state = load_state()
         for key, job in self.state["reviews"].items():
+            provider = harness.legacy_provider(job, "copilot" if os.path.isfile(
+                os.path.join(review_dir(key), "copilot.log")) else "cursor")
+            harness.adopt_legacy(job, provider)
+            harness.separate_legacy_spending(job)
             if job.get("status") == "preparing":  # the app quit before Cursor started
                 job.update(status="failed", error="Interrupted: the app quit while preparing the review")
             elif job.get("status") == "running" and not ours(job.get("pid"), job.get("chat")):
                 job["pid"] = None  # it ended while the app was quit, and its pid is someone else's now
             for entries in (job.get("explains", {}), job.get("rechecks", {})):
                 for entry in entries.values():
+                    harness.adopt_legacy(entry, harness.legacy_provider(entry, provider))
                     if entry["status"] == "running" and not ours(entry.get("pid"), entry.get("chat")):
                         entry["pid"] = None  # it ended while the app was quit
                     if entry["status"] == "preparing":  # the app quit before Cursor started
@@ -2499,6 +2621,13 @@ class PRReviewerApp(rumps.App):
                         explainer.adopt_checkout(review_dir(key))
             if "spent" not in job:  # the runs on the review's comments, each counted once: see _add_spent()
                 job["spent"] = {"explain": [], "recheck": []}
+                if provider == "copilot":
+                    for kind in ("explain", "recheck"):
+                        done = [entry for entry in job.get(kind + "s", {}).values()
+                                if entry.get("finished") and "credits" in entry]
+                        if done:
+                            job.setdefault("legacy_copilot_spent", {})[kind] = [
+                                len(done), sum(entry["credits"] or 0 for entry in done)]
         self.procs = {}  # key -> Popen of the reviews started by this run
         self.explain_procs = {}  # (key, comment id) -> Popen of the explanations started by this run
         self.recheck_procs = {}  # (key, comment id) -> Popen of the re-checks started by this run
@@ -2509,9 +2638,8 @@ class PRReviewerApp(rumps.App):
         self.opening = set()  # keys whose review window is being made
         self.automated_at = 0
         self.started_at = time.time()
-        self.models = []  # what Cursor CLI offers, for Settings; fetched when Settings opens
-        self.models_loading = False
-        self.models_error = None
+        self.models = {}  # provider -> (models, error)
+        self.models_loading = set()
         self.windows = {}  # key -> ReviewWindow
         self.info = {}  # repo key -> {"prs": [summarize() dicts]} or {"error": text}
         self.custom_prs = {}  # key -> summarize() of a PR in state["custom"], once fetched
@@ -2637,7 +2765,10 @@ class PRReviewerApp(rumps.App):
             return
         self.config_error = None
         before = {repo_key(r) for r in self.repos}
+        previous = harness.selected(self.config)
         self.config = config
+        if previous != harness.selected(config):
+            self._refresh_harness()
         if {repo_key(r) for r in self.repos} - before:
             self.next_poll_at = 0  # fetch new repos on the next tick
         self._forget_untracked()
@@ -2720,9 +2851,6 @@ class PRReviewerApp(rumps.App):
             notify("Couldn't read the Cursor costs", error)
         self.usage_error = error
         self._render()
-        if self.stats_window is not None and self.stats_window.window.isVisible():
-            self.stats_window.update(history.load(history_path()), self.config.get("monthly_budget_usd"),
-                                     self.month_spent)
 
     def poll(self, _=None):
         if self.busy or not (self.repos or self.state["custom"]):
@@ -2933,29 +3061,31 @@ class PRReviewerApp(rumps.App):
 
     # rendering
 
-    def _month_spent(self):
-        """Dollars spent on reviews this calendar month, as far as Cursor's usage events show: the finished runs, and
-        the running ones if their events are in already."""
-        finished = history.spending(history.load(history_path()))[2][1]
-        running = sum(cursor_review.credits_so_far(job.get("chat")) or 0
-                      for job in self.state["reviews"].values() if job["status"] == "running")
-        running += sum(cursor_review.credits_so_far(entry.get("chat")) or 0
-                       for job in self.state["reviews"].values()
-                       for entry in [*job.get("rechecks", {}).values(), *job.get("explains", {}).values()]
-                       if entry["status"] == "running" and entry.get("chat"))
+    def _month_spent(self, provider=None, events=None):
+        provider = provider or harness.selected(self.config)
+        events = history.load(history_path()) if events is None else events
+        finished = history.spending(history.for_harness(events, provider))[2][1]
+        month = history.periods()[2][1]
+        running = sum(harness.live_cost(entry) or 0
+                      for job in self.state["reviews"].values()
+                      for entry in [job, *job.get("rechecks", {}).values(), *job.get("explains", {}).values()]
+                      if entry["status"] == "running" and harness.of(entry) == provider
+                      and entry.get("started", month) >= month)
         return finished + running
 
     def _spending_summary(self):
         """The statistics item's second line, as [(text, rgb or None)]: today, this week and this month, and the
         budget if there is one. The share of the budget is green, amber from 80% and red once it's used up."""
-        spent = history.spending(history.load(history_path()))
+        provider = harness.selected(self.config)
+        fmt = partial(harness.format_cost, provider)
+        spent = history.spending(history.for_harness(history.load(history_path()), provider))
         running = self.month_spent - spent[2][1]  # what running reviews have spent so far: they started recently
-        text = (f"Today {usage.money(spent[0][1] + running)} · this week {usage.money(spent[1][1] + running)} · "
-                f"this month {usage.money(self.month_spent)}")
+        text = (f"Today {fmt(spent[0][1] + running)} · "
+                f"this week {fmt(spent[1][1] + running)} · this month {fmt(self.month_spent)}")
         share = self._budget_share()
         if share is None:
             return [(text, None)]
-        budget = usage.money(self.config["monthly_budget_usd"])
+        budget = fmt(self.config[harness.BUDGET_KEYS[provider]])
         if share[1] == RED:
             return [("⚠︎ Over budget", RED), (f" · {text} of {budget}", None)]
         return ([("⚠︎ ", AMBER)] if share[1] == AMBER else []) + [(f"{text} of {budget} (", None), share, (")", None)]
@@ -2963,15 +3093,16 @@ class PRReviewerApp(rumps.App):
     def _budget_share(self):
         """(percentage, rgb) of the monthly budget used: green, amber from 80%, red once it's used up. None without
         a budget."""
-        budget = self.config.get("monthly_budget_usd")
+        budget = self.config.get(harness.BUDGET_KEYS[harness.selected(self.config)])
         if budget is None:
             return None
         fraction = self.month_spent / budget
         return f"{fraction:.0%}", RED if fraction >= 1 else AMBER if fraction >= 0.8 else GREEN
 
-    def _over_budget(self):
-        budget = self.config.get("monthly_budget_usd")
-        return budget is not None and self._month_spent() >= budget
+    def _over_budget(self, provider=None):
+        provider = provider or harness.selected(self.config)
+        budget = self.config.get(harness.BUDGET_KEYS[provider])
+        return budget is not None and self._month_spent(provider) >= budget
 
     def _render(self):
         self.rendered_minute = int(time.time() // 60)
@@ -2981,6 +3112,8 @@ class PRReviewerApp(rumps.App):
         self._render_menu(to_review, reviewed, ignored, approved)
         if self.settings_window is not None and self.settings_window.window.isVisible():
             self._update_settings(to_review)
+        if self.stats_window is not None and self.stats_window.window.isVisible():
+            self._update_stats()
 
     def _render_title(self, count):
         font = NSFont.menuBarFontOfSize_(0)
@@ -3178,7 +3311,7 @@ class PRReviewerApp(rumps.App):
         return detail
 
     def _budget_used_up(self):
-        budget = self.config.get("monthly_budget_usd")
+        budget = self.config.get(harness.BUDGET_KEYS[harness.selected(self.config)])
         return budget is not None and self.month_spent >= budget
 
     @staticmethod
@@ -3234,8 +3367,8 @@ class PRReviewerApp(rumps.App):
         if status == "preparing":
             return [(" · preparing", ORANGE)]
         if status == "running":
-            credits = cursor_review.credits_so_far(job.get("chat"))
-            spent = f" · {usage.money(credits)}" if credits is not None else ""
+            credits = harness.live_cost(job)
+            spent = f" · {harness.format_cost(harness.of(job), credits)}" if credits is not None else ""
             auto = " (automatic)" if job.get("auto") else ""
             return [(f' · reviewing{auto} for {duration(now - job["started"])}{spent}', ORANGE)] + stale
         if status == "done":
@@ -3322,7 +3455,20 @@ class PRReviewerApp(rumps.App):
             return partial(self._review_dialog, key)
         if self._over_budget():
             return self._budget_alert
+        if NSEvent.modifierFlags() & NSEventModifierFlagOption:  # ⌥ Review: say what to look at as well
+            return partial(self._review_with_focus, key)
         self._start_review(key)
+
+    def _review_with_focus(self, key):
+        """Review, with what I ask it to look at as well, in my own words."""
+        if key in self.state["reviews"] or key not in self._tracked():
+            return  # started, or gone, while the menu was closing
+        response = rumps.Window(
+            "What should it look at as well? Questions or areas, in your own words. It adds to what the checks cover; "
+            "it never takes anything away.", f"Review {key}", ok="Review", cancel="Cancel", dimensions=(420, 90),
+        ).run()
+        if response.clicked == 1:
+            self._start_review(key, focus=response.text.strip() or None)
 
     def _review_dialog(self, key):
         job = self.state["reviews"].get(key)
@@ -3346,8 +3492,9 @@ class PRReviewerApp(rumps.App):
                 if self._over_budget():
                     self._budget_alert()
                     return
+                focus = job.get("focus")  # retried with what I asked it to look at
                 self._drop_review(key)
-                self._start_review(key)
+                self._start_review(key, **({"focus": focus} if focus else {}))
 
     def _notification_clicked(self, info):
         """A review's banner does what the row's button does: open the comments, or offer to retry."""
@@ -3356,47 +3503,91 @@ class PRReviewerApp(rumps.App):
             self._review_dialog(info["review"])
 
     def _budget_alert(self):
+        provider = harness.selected(self.config)
+        fmt = partial(harness.format_cost, provider)
         if rumps.alert(
             "This month's review budget is used up",
-            f'{usage.money(self._month_spent())} of {usage.money(self.config["monthly_budget_usd"])} spent. New reviews '
+            f'{fmt(self._month_spent())} of {fmt(self.config[harness.BUDGET_KEYS[provider]])} spent. New reviews '
             "can start again next month, or after raising the budget.",
             ok="Change budget…", cancel="Close",
         ) == 1:
             self.show_settings(focus="budget")
 
-    def _start_review(self, key, auto=False):
+    def _start_review(self, key, auto=False, focus=None):
         if key not in self._tracked():
             return
         session = str(uuid.uuid4())
         pr = self._tracked()[key]
+        provider = harness.selected(self.config)
+        setup = harness.setup(self.config, provider)
+        options = dict(setup["review"], agents=review_agents(self.config), harness=provider)
+        if provider == "copilot" and self.config.get("copilot_max_ai_credits"):
+            options["max_ai_credits"] = self.config["copilot_max_ai_credits"]
+        if own := self.config.get(harness.AGENT_MODEL_KEYS[provider]):
+            options["agent_models"] = dict(own)
         self.state["reviewed_activity"][key] = last_activity(pr)
         self.state["reviews"][key] = {
             "status": "preparing", "session": session, "started": time.time(),
             "title": pr["title"], "author": pr["author"], "auto": auto,
-            # for the statistics
-            "model": self.config.get("cursor_model") or cursor_review.default_model(),
+            **({"focus": focus} if focus else {}),
+            "harness": provider, "setup": setup,
+            **setup["review"],
+            "model": options["model"] or harness.RUNNERS[provider].default_model(),
         }
-        options = {"model": self.config.get("cursor_model"), "agents": review_agents(self.config)}
         # only what verification signs off reaches me: see _check_reviews
         self.state["reviews"][key]["verified"] = cursor_review.VERIFIER in options["agents"]
         self._save_state()
         self._render()
-        threading.Thread(target=self._review_worker, args=(key, session, options), daemon=True).start()
+        threading.Thread(target=self._review_worker, args=(key, session, options, auto, focus),
+                         daemon=True).start()
 
-    def _review_worker(self, key, session, options):
-        """options: start()'s model and agents."""
+    def _review_worker(self, key, session, options, auto=False, focus=None):
+        """options: start()'s model and agents. auto: an automatic review, which never asks before a big one. focus:
+        what the reviewer asked it to look at as well."""
         workdir = review_dir(key)
+        options = dict(options)
+        runner = harness.RUNNERS[options.pop("harness", "cursor")]
         try:
             token = self.token or gh_token()
             cursor_review.rmtree(workdir)  # a sealed checkout's .git is read-only
             os.makedirs(workdir)
-            meta = cursor_review.prepare(key, workdir, clones_dir(), token, repo_admins(self.config, key))
+            meta = cursor_review.prepare(key, workdir, clones_dir(), token, repo_admins(self.config, key),
+                                         review_profile(self.config, key))
+            meta["routing"] = []
+            meta["file_checks"] = file_checks.evaluate(review_profile(self.config, key).get("checks") or [],
+                                                       meta.get("manifest") or [])
+            if self.config.get("route_checks", True):  # a check with nothing to look at isn't run, or paid for
+                kept, meta["routing"] = routing.route(options["agents"], meta.get("manifest") or [])
+                options = dict(options, agents=kept)
             if not meta.get("previous"):  # no earlier comments of mine to follow up
                 options = dict(options, agents=[a for a in options["agents"] if a != cursor_review.FOLLOWUP])
             meta["followup"] = cursor_review.FOLLOWUP in options["agents"]
+            if focus:
+                cursor_review.write_focus(workdir, focus)
+                options["focus"] = True
+            found = routing.shards(meta.get("manifest") or [], self.config["shard_files"], self.config["shard_lines"])
+            meta["files"] = sum(len(s) for s in found)
+            if len(found) > 1:  # a big change: each check runs once per shard
+                routing.write_shards(workdir, found)
+                options["shards"] = len(found)
+            needed = routing.launches(options["agents"], len(found))
+            if needed > self.config["confirm_launches"]:
+                AppHelper.callAfter(self._review_is_big, key, session, runner, meta, options, needed, auto)
+                return
+        except urllib.error.HTTPError as e:
+            AppHelper.callAfter(self._review_failed, key, session, http_error_text(e))
+            return
+        except Exception as e:
+            AppHelper.callAfter(self._review_failed, key, session, str(e))
+            return
+        self._launch_review(key, session, runner, meta, options)
+
+    def _launch_review(self, key, session, runner, meta, options):
+        """Start the review's run, once its folder is ready (and, for a big one, I said to go on)."""
+        try:
             # the budget only keeps reviews from starting: one cut off by it would leave no result to show
-            meta["chat"] = cursor_review.new_session()
-            proc = cursor_review.start(key, workdir, meta["chat"], meta["base"], **options)
+            meta["chat"] = runner.new_session()
+            proc = runner.start(key, review_dir(key), meta["chat"], meta["base"], **options)
         except urllib.error.HTTPError as e:
             AppHelper.callAfter(self._review_failed, key, session, http_error_text(e))
             return
@@ -3405,6 +3596,30 @@ class PRReviewerApp(rumps.App):
             return
         AppHelper.callAfter(self._review_started, key, session, proc, meta)
 
+    def _review_is_big(self, key, session, runner, meta, options, needed, auto):
+        """A review that needs more agent runs than the limit asks first, and an automatic one doesn't start."""
+        job = self.state["reviews"].get(key)
+        if not job or job["session"] != session:  # stopped while preparing
+            return
+        shards = options.get("shards", 1)
+        usual = routing.launches(options["agents"], 1)
+        text = (f"This PR changes {meta.get('files', 0)} files that need checking. They're split into {shards} shard"
+                f"{'s' if shards != 1 else ''}, and every check runs on each, so the review needs about {needed} agent "
+                f"runs against about {usual} for a small PR, and costs roughly in proportion.")
+        if auto:
+            self._review_failed(key, session, f"Too big for an automatic review. {text} Start it yourself with "
+                                f"Review to go on.")
+            return
+        if rumps.alert("Review a big PR?", text, ok="Review", cancel="Cancel") != 1:
+            if self.state["reviews"].get(key) is job:
+                self._drop_review(key)
+                self._save_state()
+                self._render()
+            return
+        if self.state["reviews"].get(key) is not job:  # changed while the alert was up
+            return
+        threading.Thread(target=self._launch_review, args=(key, session, runner, meta, options), daemon=True).start()
+
     def _review_started(self, key, session, proc, meta):
         job = self.state["reviews"].get(key)
         if not job or job["session"] != session:  # stopped while preparing
@@ -3412,6 +3627,7 @@ class PRReviewerApp(rumps.App):
             return
         self.procs[key] = proc
         job.update(status="running", pid=proc.pid, chat=meta["chat"], head=meta["head"], followup=meta["followup"],
+                   routing=meta.get("routing") or [], file_checks=meta.get("file_checks") or [],
                    previous=meta.get("previous", 0), earlier=meta.get("earlier") if meta["followup"] else None)
         self._save_state()
         self._render()
@@ -3479,6 +3695,11 @@ class PRReviewerApp(rumps.App):
             return "approve"  # not when verification held back findings it didn't check: they may be real
         return None
 
+    def _push_extras(self, session):
+        """What a push is given beyond the comments: the review's session, for its marks, and the docs checklist
+        switch when it's on."""
+        return {"session": session, **({"consolidate_docs": True} if self.config.get("consolidate_docs") else {})}
+
     def _window_lets_push(self, key):
         """Not while the review's window has a comment being edited, or one I unticked: that's mine to push. Without
         the window, e.g. after a restart, as it was last: kept with the review by _hold()."""
@@ -3531,9 +3752,9 @@ class PRReviewerApp(rumps.App):
             if str(c["id"]) in editing or (only is not None and str(c["id"]) not in only):
                 continue
             step = flow.auto_step(st, automation["explain"], automation["recheck"])
-            if step == "explain" and self.explain(key, job["session"], c) is None:  # not over budget
+            if step == "explain" and self.explain(key, job["session"], c, automatic=True) is None:
                 started = True
-            elif step == "recheck" and self.recheck(key, job["session"], c) is None:  # not over budget
+            elif step == "recheck" and self.recheck(key, job["session"], c, automatic=True) is None:
                 started = True
         if started:
             self._explanation_changed(key)
@@ -3583,7 +3804,7 @@ class PRReviewerApp(rumps.App):
         window = self.windows.get(key)
         on_pr = set(job.get("on_pr") or ())  # what the window left out when it opened, as it's on the PR already
         try:  # the open window leaves out the comments already on the PR
-            comments = window.comments if window else [c for c in cursor_review.read_result(review_dir(key))["comments"]
+            comments = window.comments if window else [c for c in read_review(review_dir(key), job)["comments"]
                                                        if str(c["id"]) not in on_pr]
         except Exception:
             return None  # opening the review says what's wrong
@@ -3618,14 +3839,21 @@ class PRReviewerApp(rumps.App):
                     AppHelper.callAfter(self._approved, key, 0, True, session=session)
                     return
                 try:
-                    result = cursor_review.read_result(review_dir(key))
+                    result = read_review(review_dir(key), job)
                 except Exception as e:
                     AppHelper.callAfter(self._auto_failed, key, action, str(e))
                     AppHelper.callAfter(self._result_lost, key, job["session"], str(e), False)
                     return
-                fresh, skipped, summary = cursor_review.to_push(key, result["comments"], token, result["summary"])
+                fresh, skipped, summary = cursor_review.to_push(key, result["comments"], token, result["summary"],
+                                                                 session)
                 if fresh or summary:
-                    cursor_review.push(key, review_dir(key), job["head"], fresh, token, summary)
+                    try:
+                        cursor_review.push(key, review_dir(key), job["head"], fresh, token, summary,
+                                           **self._push_extras(session))
+                    except Exception:
+                        # it may have got there before the connection broke: its marks say
+                        if not cursor_review.push_landed(key, token, session, fresh, summary):
+                            raise
                 AppHelper.callAfter(self._pushed, key, len(fresh), skipped, True, bool(summary), False,
                                     [c["id"] for c in fresh], session=session,
                                     replied=[c["reply_to"] for c in fresh if c.get("reply_to")])
@@ -3656,17 +3884,20 @@ class PRReviewerApp(rumps.App):
                 continue
             self.procs.pop(key, None)
             workdir = review_dir(key)
-            job["credits"] = self._credits(workdir, job.get("chat"))
+            provider = harness.of(job)
+            job["credits"] = self._credits(workdir, job.get("chat"), provider)
             try:
-                result = cursor_review.read_result(workdir)
+                result = read_review(workdir, job)
                 # Cursor's result as it wrote it, the one time it's read so: what only the app knows is the app's
                 cleared = cursor_review.untrusted(result)
                 if not job.get("followup") and result["followups"]:  # Cursor wasn't asked for them
                     result["followups"], cleared = [], True
                 held = job.get("verified") and cursor_review.signed_off(result)
                 joined = job.get("followup") and cursor_review.note_followups(workdir, result, job.get("earlier"))
+                routed = cursor_review.note_routing(result, job.get("routing"))
+                routed = file_checks.add(result, job.get("file_checks")) or routed
                 job.pop("earlier", None)  # only needed for this first read
-                if cursor_review.note_access(workdir, result) or held or joined or cleared:
+                if harness.RUNNERS[provider].note_access(workdir, result) or held or joined or cleared or routed:
                     cursor_review.save_result(workdir, result)  # what verification didn't sign off is held back
                 job["held"] = held or 0
                 job["followups"] = cursor_review.followup_counts(result)
@@ -3674,16 +3905,17 @@ class PRReviewerApp(rumps.App):
                 job["comments"] = len(comments)
                 job["must_fix"] = sum(1 for c in comments if c["severity"] == "MUST-FIX")
                 job["unread_tickets"] = [t["key"] for t in cursor_review.unread_tickets(result)]
+                job["coverage"] = cursor_review.coverage_counts(result)
                 job["status"] = "done"
                 n = job["comments"]
                 unread = f' · couldn\'t open {", ".join(job["unread_tickets"])}' if job["unread_tickets"] else ""
                 notify(f"Review of {key} is done",
-                       f'{n} comment{"s" if n != 1 else ""} · {cost_label(job.get("chat"))}{unread}',
+                       f'{n} comment{"s" if n != 1 else ""} · {run_cost_label(job)}{unread}',
                        partial(self._notification_clicked, {"review": key, "session": job["session"]}))
             except Exception as e:
                 # The app's own failure, e.g. a full disk, is a failed review too: what's saved may still hold
                 # what verification didn't sign off. Retry runs it again.
-                error = str(e) if isinstance(e, RuntimeError) else f"Couldn't process Cursor's result: {e}"
+                error = str(e) if isinstance(e, RuntimeError) else f"Couldn't process {harness.NAMES[provider]}'s result: {e}"
                 job.update(status="failed", error=error)
                 notify(f"Review of {key} failed", error,
                        partial(self._notification_clicked, {"review": key, "session": job["session"]}))
@@ -3695,20 +3927,27 @@ class PRReviewerApp(rumps.App):
             self._render()
 
     @staticmethod
-    def _credits(files, chat):
+    def _credits(files, chat, provider="cursor"):
         """What a run that ended used: tokens at once, the cost once Cursor's usage events show it (see
         usage.sync()). When the log can't be read, only that is said, marked with the error."""
         try:
-            return cursor_review.credits(files, chat)
+            return harness.RUNNERS[provider].credits(files, chat)
         except Exception as e:
             return {"total": 0.0, "agents": [], "tokens": 0, "models": [], "pending": True, "error": str(e)}
 
     @staticmethod
-    def _add_spent(job, kind, chat):
-        """A run on one of the review's comments ended, kind "explain" or "recheck": count it in the review's "spent",
-        {kind: [chat of each run]}. Every run counts, not only each comment's latest."""
+    def _add_spent(job, kind, entry, spent):
+        """Keep each run once, including Copilot's final cost if its CLI logs later go away."""
+        chat = entry.get("chat")
+        if not chat:
+            return
+        if harness.of(entry) == "copilot":
+            runs = job.setdefault("copilot_spent", {}).setdefault(kind, {})
+            runs[chat] = spent["total"]
+            return
+        harness.separate_legacy_spending(job)
         runs = job.setdefault("spent", {}).setdefault(kind, [])
-        if chat and chat not in runs:
+        if chat not in runs:
             runs.append(chat)
 
     @staticmethod
@@ -3716,35 +3955,53 @@ class PRReviewerApp(rumps.App):
         """What the review cost so far: {"review": dollars, "explain": [runs, dollars], "recheck": [runs, dollars],
         "total", "pending": how many runs Cursor's usage events don't show a cost for yet}, from the ledger. The
         runs still going count with what they've cost so far, if anything."""
-        pending = 0
+        provider = harness.of(job)
+        found = {p: {"review": 0.0, "pending": 0} for p in harness.NAMES}
 
-        def cost(chat):
-            nonlocal pending
-            found = cursor_review.credits_so_far(chat)
-            pending += found is None
-            return found or 0.0
+        def cost(p, chat, fallback=0):
+            value = harness.live_cost({"harness": p, "chat": chat})
+            found[p]["pending"] += p == "cursor" and value is None
+            return fallback if value is None else value
 
-        review = cost(job.get("chat")) if job.get("chat") else (job.get("credits") or {}).get("total") or 0.0
-        found = {"review": review}
+        snapshot = (job.get("credits") or {}).get("total") or 0.0
+        found[provider]["review"] = (cost(provider, job["chat"], snapshot) if job.get("chat")
+                                     and (provider == "cursor" or job.get("status") == "running") else snapshot)
         for kind, entries in (("explain", job.get("explains", {})), ("recheck", job.get("rechecks", {}))):
             runs = list((job.get("spent") or {}).get(kind) or [])
-            runs += [e["chat"] for e in entries.values() if e["status"] == "running" and e.get("chat")
-                     and e["chat"] not in runs]
-            found[kind] = [len(runs), sum(cost(chat) for chat in runs)]
-        found["total"] = review + found["explain"][1] + found["recheck"][1]
-        found["pending"] = pending
-        return found
+            legacy = (job.get("legacy_copilot_spent") or {}).get(kind, [0, 0.0])
+            if len(runs) == 2 and isinstance(runs[0], int):
+                legacy, runs = runs, []
+            copilot = (job.get("copilot_spent") or {}).get(kind) or {}
+            running = [e for e in entries.values() if e["status"] == "running" and e.get("chat")]
+            runs.extend(e["chat"] for e in running if harness.of(e) == "cursor" and e["chat"] not in runs)
+            active = [e for e in running if harness.of(e) == "copilot" and e["chat"] not in copilot]
+            found["cursor"][kind] = [len(runs), sum(cost("cursor", chat) for chat in runs)]
+            found["copilot"][kind] = [legacy[0] + len(copilot) + len(active), legacy[1] + sum(copilot.values())
+                                      + sum(cost("copilot", e["chat"]) for e in active)]
+        for part in found.values():
+            part["total"] = part["review"] + part["explain"][1] + part["recheck"][1]
+        own = found.pop(provider)
+        other = {p: part for p, part in found.items() if part["explain"][0] or part["recheck"][0]}
+        return dict(own, **({"harness": provider} if provider != "cursor" else {}),
+                    **({"other": other} if other else {}))
 
     @staticmethod
-    def _log_explain(key, entry, spent):
+    def _log_explain(key, entry, spent, job):
         """An explanation ended: what it spent goes in the history, under Explanations."""
         history.append(history_path(), {
             "event": "explain", "key": key, "status": entry["status"], "verdict": entry.get("verdict"),
             "credits": round(spent["total"], 3), "session": entry.get("chat"),
             "tokens": spent["tokens"], "models": [[m, round(c, 3)] for m, c in spent["models"]],
             "model": entry.get("model_used"),
+            **PRReviewerApp._history_identity(entry, spent, job),
             **({"credits_error": spent["error"]} if spent.get("error") else {}),
         })
+
+    @staticmethod
+    def _history_identity(entry, spent, job):
+        return {"harness": harness.of(entry), "review_id": job.get("session"), "review_started": job.get("started"),
+                **({k: entry[k] for k in ("effort", "context") if entry.get(k)}),
+                **({"agents": spent.get("agents") or []} if harness.of(entry) == "copilot" else {})}
 
     def _drop_review(self, key):
         """Forget a review: stop its Cursor, close its window, delete its files, keeping what a finished one said
@@ -3765,20 +4022,22 @@ class PRReviewerApp(rumps.App):
                     # what it has used so far counts, as a stopped review's does
                     files = (cursor_review.recheck_dir(workdir, cid) if entries == "rechecks"
                              else explainer.explain_dir(workdir, cid))
-                    spent = self._credits(files, entry.get("chat"))
+                    spent = self._credits(files, entry.get("chat"), harness.of(entry))
                     if entries == "rechecks":
                         history.append(history_path(), {
                             "event": "recheck", "key": key, "status": "stopped", "outcome": None,
                             "credits": round(spent["total"], 3), "session": entry.get("chat"),
                             "tokens": spent["tokens"], "models": [[m, round(c, 3)] for m, c in spent["models"]],
                             "model": entry.get("model_used"),
+                            **self._history_identity(entry, spent, job),
                         })
                     else:
-                        self._log_explain(key, dict(entry, status="stopped"), spent)
+                        self._log_explain(key, dict(entry, status="stopped"), spent, job)
         if job and job.get("status") == "running" and job.get("pid"):
             cursor_review.stop(job["pid"])
             # what it has used so far
-            self._log_review(key, dict(job, status="stopped", credits=self._credits(workdir, job.get("chat"))))
+            self._log_review(key, dict(job, status="stopped",
+                                      credits=self._credits(workdir, job.get("chat"), harness.of(job))))
         # Out of the way now, so a review started next in the same place keeps its own files: deleted in the
         # background, once what Past reviews keeps is taken from it.
         gone = f"{workdir}.old-{(job or {}).get('session') or uuid.uuid4()}"
@@ -3806,7 +4065,7 @@ class PRReviewerApp(rumps.App):
         if not job or job["status"] != "done":
             return None
         try:
-            result = cursor_review.read_result(review_dir(key))
+            result = read_review(review_dir(key), job)
         except Exception:
             return None  # its files are gone: nothing to keep
         try:
@@ -3819,9 +4078,12 @@ class PRReviewerApp(rumps.App):
             return {
                 "key": key, "session": job["session"], "title": job.get("title", ""), "author": job.get("author", ""),
                 "started": job["started"], "ended": time.time(), "head": job.get("head"),
-                "chat": job.get("chat"), "credits": job.get("credits") or {"total": 0.0, "agents": []},
+                "harness": harness.of(job), "chat": job.get("chat"),
+                "credits": job.get("credits") or {"total": 0.0, "agents": []},
                 "result": result, "spent_runs": job.get("spent") or {},
-                "spent": {k: v for k, v in self.spending(job).items() if k in ("explain", "recheck", "pending")},
+                "copilot_spent": job.get("copilot_spent") or {},
+                "legacy_copilot_spent": job.get("legacy_copilot_spent") or {},
+                "spent": {k: v for k, v in self.spending(job).items() if k in ("explain", "recheck", "pending", "other")},
                 "explanations": explanations, "code": [], "pushed": job.get("pushed", []),
                 "summary_pushed": job.get("summary_pushed", False), "approved": job.get("approved", False),
                 "discarded": job.get("discarded", False),
@@ -3848,6 +4110,8 @@ class PRReviewerApp(rumps.App):
 
     def _open_past_review(self, review):
         """The review window, read-only, on what was kept of the review."""
+        provider = harness.legacy_provider(review, "copilot")
+        review = dict(review, harness=provider)
         window = self.past_review_windows.get(review["session"])
         if window is None:
             key, result = review["key"], review["result"]
@@ -3855,13 +4119,12 @@ class PRReviewerApp(rumps.App):
             pr = {"number": number, "title": review.get("title", ""), "author": review.get("author", "")}
             explanations = review.get("explanations") or {}
             unexplained = {"status": None, "text": "", "error": "", "meta": "", "stale": False, "verdict": None,
-                           "concern": None, "recheck": None}
+                           "concern": None, "recheck": None, "review_harness": provider}
             window = self.past_review_windows[review["session"]] = ReviewWindow(
                 key, pr, result, result["comments"], 0, [], review_credits(review), {
                     "open": partial(webbrowser.open, f"https://github.com/{owner}/{name}/pull/{number}"),
                     "explanation": lambda c: explanations.get(str(c["id"]), unexplained),
-                    "spent": lambda: {k: v for k, v in self.spending(
-                        {"spent": review.get("spent_runs") or {}}).items() if k in ("explain", "recheck", "pending")}
+                    "spent": lambda: self.spending(dict(review, spent=review["spent_runs"]))
                     if review.get("spent_runs") is not None else review.get("spent") or {},
                 }, code=past_reviews.code_map(review.get("code") or []), colors=agent_colors(self.config),
                 past={"pushed": set(review.get("pushed") or ()), "summary_pushed": review.get("summary_pushed"),
@@ -3876,18 +4139,20 @@ class PRReviewerApp(rumps.App):
         if key in self.opening:
             return  # a click while it's being made
         self.opening.add(key)
-        session, head = self.state["reviews"][key]["session"], self.state["reviews"][key].get("head")
+        job = self.state["reviews"][key]
+        session, head = job["session"], job.get("head")
 
         def worker():
             try:
                 try:
-                    result = cursor_review.read_result(review_dir(key))
+                    result = read_review(review_dir(key), job)
                 except Exception as e:
                     AppHelper.callAfter(self._result_lost, key, session, str(e))
                     return
                 try:
                     fresh, skipped, summary = cursor_review.to_push(key, result["comments"],
-                                                                     self.token or gh_token(), result["summary"])
+                                                                     self.token or gh_token(), result["summary"],
+                                                                     session)
                 except Exception as e:  # e.g. a rate limit: GitHub's reason, not "HTTP Error 403: Forbidden"
                     AppHelper.callAfter(rumps.alert, f"Can't open the review of {key}",
                                         http_error_text(e) if isinstance(e, urllib.error.HTTPError) else str(e))
@@ -3926,8 +4191,9 @@ class PRReviewerApp(rumps.App):
         with open(os.path.join(workdir, "context", "diff.patch"), encoding="utf-8") as f:
             lines = cursor_review.commentable_lines(f.read())
         inline = [c for c in fresh if c["path"] and c["line"] in lines.get(c["path"], ())]
-        transcript = next((p for p in (os.path.join(workdir, "session.md"), os.path.join(workdir, "cursor.log"))
-                           if os.path.exists(p)), None)
+        transcript = next((p for p in (os.path.join(workdir, "session.md"),
+                                       os.path.join(workdir, harness.RUNNERS[harness.of(job)].LOG))
+                           if os.path.isfile(p) and not os.path.islink(p)), None)
         window = ReviewWindow(key, pr, result, fresh, skipped, inline, review_credits(job), {
             "push": partial(self._push_review, key) if fresh else None,
             "approve": partial(self._approve, key),
@@ -3949,7 +4215,19 @@ class PRReviewerApp(rumps.App):
 
     # explanations of the comments, by Cursor with the Explanations settings
 
-    def explain(self, key, session, comment):
+    def _comment_setup(self, job, cid, automatic):
+        if automatic:
+            if setup := job.get("comment_setups", {}).get(cid) or job.get("setup"):
+                return setup
+            setup = harness.setup(self.config, harness.of(job))
+            setup["review"].update({k: job[k] for k in setup["review"] if job.get(k)})
+            return setup
+        return harness.setup(self.config, harness.selected(self.config))
+
+    def _comment_over_budget(self, provider):
+        return self._over_budget() if provider == harness.selected(self.config) else self._over_budget(provider)
+
+    def explain(self, key, session, comment, *, automatic=False):
         """Have Cursor explain a comment of a finished review, in the background, with the Explanations settings.
         Costs money, within the budget. Its state goes in the review's "explains": {"status": preparing|running|
         done|failed, "session", "chat" (its Cursor chat), "pid", "started", "finished", "model" (as set, None for
@@ -3963,14 +4241,18 @@ class PRReviewerApp(rumps.App):
         entry = job.setdefault("explains", {}).get(cid)
         if entry and entry["status"] in ("preparing", "running"):
             return None
-        if self._over_budget():
-            return "The monthly budget is used up."
         self._check_config()
-        options = {"model": self.config.get("explain_model")}
+        setup = self._comment_setup(job, cid, automatic)
+        provider, options = setup["harness"], setup["explain"]
+        runner = harness.RUNNERS[provider]
+        if self._comment_over_budget(provider):
+            return "The monthly budget is used up."
+        if not automatic:
+            job.setdefault("comment_setups", {})[cid] = setup
         explain_session = str(uuid.uuid4())
         job["explains"][cid] = dict(options, status="preparing", session=explain_session, started=time.time(),
                                     hash=explainer.comment_hash(comment),
-                                    model_used=options["model"] or cursor_review.default_model())
+                                    harness=provider, model_used=options["model"] or runner.default_model())
         self.explain_texts.pop((key, session, cid), None)
         self._save_state()
         owner, name, _ = cursor_review.split_key(key)
@@ -3984,9 +4266,10 @@ class PRReviewerApp(rumps.App):
                 AppHelper.callAfter(self._explain_failed, key, session, cid, f"Couldn't check out the PR's code: {e}")
                 return
             try:
-                chat = cursor_review.new_session()
+                chat = runner.new_session()
                 proc = explainer.start(key, workdir, cid, chat, comment, rechecked=rechecked,
-                                       sources=ReviewWindow.SOURCES, **options)
+                                       sources=ReviewWindow.SOURCES,
+                                       **({"provider": provider} if provider == "copilot" else {}), **options)
             except Exception as e:
                 explainer.release_checkout(workdir)
                 AppHelper.callAfter(self._explain_failed, key, session, cid, str(e))
@@ -4050,10 +4333,11 @@ class PRReviewerApp(rumps.App):
             return
         cursor_review.stop(entry["pid"])
         self.explain_procs.pop((key, cid), None)
-        spent = self._credits(explainer.explain_dir(review_dir(key), cid), entry.get("chat"))
+        spent = self._credits(explainer.explain_dir(review_dir(key), cid), entry.get("chat"), harness.of(entry))
         entry.update(status="failed", error="Stopped.", finished=time.time(), credits=round(spent["total"], 3))
-        self._log_explain(key, dict(entry, status="stopped"), spent)
-        self._add_spent(self.state["reviews"][key], "explain", entry.get("chat"))
+        job = self.state["reviews"][key]
+        self._log_explain(key, dict(entry, status="stopped"), spent, job)
+        self._add_spent(job, "explain", entry, spent)
         self._save_state()
         threading.Thread(target=explainer.release_checkout, args=(review_dir(key),), daemon=True).start()
         self._explanation_changed(key)
@@ -4072,19 +4356,20 @@ class PRReviewerApp(rumps.App):
                     continue
                 self.explain_procs.pop((key, cid), None)
                 workdir = review_dir(key)
-                spent = self._credits(explainer.explain_dir(workdir, cid), entry.get("chat"))
+                provider = harness.of(entry)
+                spent = self._credits(explainer.explain_dir(workdir, cid), entry.get("chat"), provider)
                 try:
-                    answer = explainer.read(workdir, cid)
+                    answer = explainer.read(workdir, cid, **({"provider": provider} if provider == "copilot" else {}))
                     entry.update(status="done", answer_model=answer["model"], verdict=answer["verdict"])
                     self.explain_texts[(key, job["session"], cid)] = answer
                     self._add_step(job, cid, {"who": flow.EXPLAINER, "verdict": answer["verdict"],
-                                              "hash": entry["hash"]}, edits_since=entry["started"])
+                                              "harness": provider, "hash": entry["hash"]}, edits_since=entry["started"])
                 except Exception as e:  # anything else would stop every tick, again after a restart
                     entry.update(status="failed", error=str(e))
                 entry.update(finished=time.time(), credits=round(spent["total"], 3))
                 entry["seconds"] = entry["finished"] - entry["started"]
-                self._log_explain(key, entry, spent)
-                self._add_spent(job, "explain", entry.get("chat"))
+                self._log_explain(key, entry, spent, job)
+                self._add_spent(job, "explain", entry, spent)
                 self._save_state()
                 threading.Thread(target=explainer.release_checkout, args=(workdir,), daemon=True).start()
                 self._explanation_changed(key)
@@ -4113,22 +4398,27 @@ class PRReviewerApp(rumps.App):
         info = {"status": None, "text": "", "error": "", "meta": "", "stale": False, "verdict": None,
                 "concern": None, "correction": None, "recheck": self.recheck_info(key, session, cid),
                 "steps": list(job.get("steps", {}).get(cid, [])) if job.get("session") == session else [],
-                "finished": None}
+                "finished": None, "review_harness": harness.of(job),
+                "manual_harness": harness.selected(self.config)}
         if entry is None:
             return info
         info.update(status=entry["status"], finished=entry.get("finished"))
-        model = entry.get("model_used") or "Cursor's default model"
+        provider = harness.of(entry)
+        model = entry.get("model_used") or f"{harness.NAMES[provider]}'s default model"
+        if provider == "copilot" and entry.get("effort"):
+            model += f' ({entry["effort"]})'
         if entry["status"] in ("preparing", "running"):
             seconds = int(time.time() - entry["started"])
             info["meta"] = f"{model} · {seconds // 60}:{seconds % 60:02d}"
         elif entry["status"] == "failed":
-            spent = f' · {cost_label(entry.get("chat"))}' if entry.get("chat") else ""
+            spent = f' · {run_cost_label(entry)}' if entry.get("chat") else ""
             info.update(error=entry.get("error") or "", meta=f"{model}{spent}")
         else:
             answer = self.explain_texts.get((key, session, cid))
             if answer is None:
                 try:
-                    answer = self.explain_texts[(key, session, cid)] = explainer.read(review_dir(key), cid)
+                    answer = self.explain_texts[(key, session, cid)] = explainer.read(
+                        review_dir(key), cid, **({"provider": provider} if provider == "copilot" else {}))
                 except RuntimeError as e:
                     info.update(status="failed", error=str(e))
                     return info
@@ -4136,12 +4426,12 @@ class PRReviewerApp(rumps.App):
                         verdict=answer.get("verdict"), concern=answer.get("concern"),
                         correction=answer.get("correction"),
                         meta=f'{entry.get("answer_model") or model} · took '
-                             f'{round(entry.get("seconds", 0))}s · {cost_label(entry.get("chat"))}')
+                             f'{round(entry.get("seconds", 0))}s · {run_cost_label(entry)}')
         return info
 
     # re-checks by Cursor, of a comment the explanation questioned
 
-    def recheck(self, key, session, comment):
+    def recheck(self, key, session, comment, *, automatic=False):
         """Have Cursor's verifier check the comment again, against the concerns of the explanation, and keep,
         correct or drop it. Costs money, within the budget. Its state goes in the review's "rechecks":
         {comment id: {"status": preparing|running|done|failed, "session", "chat" (its Cursor chat), "pid",
@@ -4156,20 +4446,25 @@ class PRReviewerApp(rumps.App):
         if entry and entry["status"] in ("preparing", "running"):
             return None
         window = self.windows.get(key)
-        result = window.result if window else cursor_review.read_result(review_dir(key))
+        result = window.result if window else read_review(review_dir(key), job)
         if not any(str(c["id"]) == cid for c in result["comments"]):
-            return "Cursor dropped this comment, or it was pushed: it's no longer in the review."
+            writer = harness.of(job.get("rechecks", {}).get(cid) or job)
+            return f"{harness.NAMES[writer]} dropped this comment, or it was pushed: it's no longer in the review."
         info = self.explanation(key, session, comment)
         if info["status"] != "done" or info["stale"]:
-            return "Explain the comment first: Cursor checks the explanation's concerns."
-        if self._over_budget():
-            return "The monthly budget is used up."
+            return "Explain the comment first: the re-check uses the explanation's concerns."
         self._check_config()
-        options = {"model": self.config.get("cursor_model")}
+        setup = self._comment_setup(job, cid, automatic)
+        provider, options = setup["harness"], setup["review"]
+        runner = harness.RUNNERS[provider]
+        if self._comment_over_budget(provider):
+            return "The monthly budget is used up."
+        if not automatic:
+            job.setdefault("comment_setups", {})[cid] = setup
         recheck_session = str(uuid.uuid4())
         job["rechecks"][cid] = dict(options, status="preparing", session=recheck_session, started=time.time(),
                                     hash=explainer.comment_hash(comment), concern=info.get("concern"),
-                                    model_used=self.config.get("cursor_model") or cursor_review.default_model())
+                                    harness=provider, model_used=options["model"] or runner.default_model())
         self._save_state()
         owner, name, _ = cursor_review.split_key(key)
         clone, workdir = os.path.join(clones_dir(), owner, name), review_dir(key)
@@ -4184,8 +4479,8 @@ class PRReviewerApp(rumps.App):
                 AppHelper.callAfter(self._recheck_failed, key, session, cid, f"Couldn't check out the PR's code: {e}")
                 return
             try:
-                chat = cursor_review.new_session()
-                proc = cursor_review.start_recheck(key, workdir, cid, chat, comment, concerns, **options)
+                chat = runner.new_session()
+                proc = runner.start_recheck(key, workdir, cid, chat, comment, concerns, **options)
             except Exception as e:
                 explainer.release_checkout(workdir)
                 AppHelper.callAfter(self._recheck_failed, key, session, cid, str(e))
@@ -4238,22 +4533,27 @@ class PRReviewerApp(rumps.App):
                 self.recheck_procs.pop((key, cid), None)
                 workdir = review_dir(key)
                 files = cursor_review.recheck_dir(workdir, cid)
-                spent = self._credits(files, entry.get("chat"))
+                provider = harness.of(entry)
+                spent = self._credits(files, entry.get("chat"), provider)
                 try:
-                    outcome = cursor_review.read_recheck(workdir, cid)
+                    outcome = cursor_review.read_recheck(workdir, cid, **(
+                        {"diagnostics": copilot_review.why_no_result, "provider": "Copilot"}
+                        if provider == "copilot" else {}))
                     entry.update(status="done", reason=outcome["reason"],
                                  outcome=self._apply_recheck(key, job, cid, outcome) or "gone")
                     comment = self._comment_now(key, cid)
                     self._add_step(job, cid, {"who": "cursor", "outcome": entry["outcome"],
+                                              "harness": provider,
                                               "hash": explainer.comment_hash(comment) if comment else None})
                 except (RuntimeError, OSError) as e:
                     entry.update(status="failed", error=str(e))
                 entry.update(finished=time.time(), credits=round(spent["total"], 3))
-                self._add_spent(job, "recheck", entry.get("chat"))
+                self._add_spent(job, "recheck", entry, spent)
                 history.append(history_path(), {
                     "event": "recheck", "key": key, "status": entry["status"], "outcome": entry.get("outcome"),
                     "credits": round(spent["total"], 3), "session": entry.get("chat"), "tokens": spent["tokens"],
                     "models": [[m, round(c, 3)] for m, c in spent["models"]], "model": entry.get("model_used"),
+                    **self._history_identity(entry, spent, job),
                     **({"credits_error": spent["error"]} if spent.get("error") else {}),
                 })
                 self._save_state()
@@ -4282,7 +4582,7 @@ class PRReviewerApp(rumps.App):
         """The comment with id cid as the review has it now, from the open window if there is one, or None."""
         window = self.windows.get(key)
         try:
-            result = window.result if window else cursor_review.read_result(review_dir(key))
+            result = window.result if window else read_review(review_dir(key), self.state["reviews"].get(key) or {})
         except Exception:
             return None
         return next((c for c in result["comments"] if str(c["id"]) == cid), None)
@@ -4291,7 +4591,7 @@ class PRReviewerApp(rumps.App):
         """Apply the verdict to the review's result, the one in its open window if there is one, and save it."""
         workdir = review_dir(key)
         window = self.windows.get(key)
-        result = window.result if window else cursor_review.read_result(workdir)
+        result = window.result if window else read_review(workdir, job)
         applied = cursor_review.apply_recheck(result, cid, outcome)
         if applied is None:
             return None
@@ -4309,12 +4609,13 @@ class PRReviewerApp(rumps.App):
         if entry is None:
             return None
         info = {"status": entry["status"], "outcome": entry.get("outcome"), "reason": entry.get("reason") or "",
+                "harness": harness.of(entry),
                 "error": entry.get("error") or "", "meta": "", "finished": entry.get("finished")}
         if entry["status"] in ("preparing", "running"):
             seconds = int(time.time() - entry["started"])
             info["meta"] = f"{seconds // 60}:{seconds % 60:02d}"
         elif entry["status"] == "done":
-            info["meta"] = cost_label(entry.get("chat"))
+            info["meta"] = run_cost_label(entry)
         return info
 
     def _save_edits(self, key, session, result):
@@ -4404,7 +4705,7 @@ class PRReviewerApp(rumps.App):
             return
         window = self.windows.get(key)
         try:
-            result = window.result if window else cursor_review.read_result(review_dir(key))
+            result = window.result if window else read_review(review_dir(key), job)
             for f in result["followups"]:
                 if f["id"] == fid:
                     f["reopened"] = True
@@ -4436,14 +4737,20 @@ class PRReviewerApp(rumps.App):
                         AppHelper.callAfter(self._push_approve_moved, key, comments, summary, job["head"], head)
                         return
                 # someone may have commented meanwhile
-                fresh, _, summary_new = cursor_review.to_push(key, comments, token, summary)
-                if approve and not latest:  # one review: the comments, and the approval, even with no comments left
-                    cursor_review.push(key, review_dir(key), job["head"], fresh, token, summary_new, approve=True)
-                else:
-                    if fresh or summary_new:
-                        cursor_review.push(key, review_dir(key), job["head"], fresh, token, summary_new)
-                    if approve:  # the commit the dialog named: GitHub refuses it if there's a newer one
-                        cursor_review.approve(key, latest, token)
+                fresh, _, summary_new = cursor_review.to_push(key, comments, token, summary, session)
+                try:
+                    if approve and not latest:  # one review: the comments, and the approval, even with none left
+                        cursor_review.push(key, review_dir(key), job["head"], fresh, token, summary_new, approve=True,
+                                           **self._push_extras(session))
+                    elif fresh or summary_new:
+                        cursor_review.push(key, review_dir(key), job["head"], fresh, token, summary_new,
+                                           **self._push_extras(session))
+                except Exception:
+                    # it may have got there before the connection broke: its marks say, so it isn't posted twice
+                    if not cursor_review.push_landed(key, token, session, fresh, summary_new):
+                        raise
+                if approve and latest:  # the commit the dialog named: GitHub refuses it if there's a newer one
+                    cursor_review.approve(key, latest, token)
             except urllib.error.HTTPError as e:
                 AppHelper.callAfter(self._push_failed, key, http_error_text(e))
                 return
@@ -4488,7 +4795,9 @@ class PRReviewerApp(rumps.App):
             # [model, dollars]
             "models": [[m[0], round(m[1], 3)] for m in credits.get("models") or []],
             "model": job.get("model"),
+            **self._history_identity(job, credits, job),
             "comments": job.get("comments", 0), "must_fix": job.get("must_fix", 0),
+            **({"coverage": job["coverage"]} if job.get("coverage") else {}),
             **({"credits_error": credits["error"]} if credits.get("error") else {}),
         })
 
@@ -4528,7 +4837,7 @@ class PRReviewerApp(rumps.App):
         marks them, for Past reviews."""
         window = self.windows.get(key)
         try:
-            result = window.result if window else cursor_review.read_result(review_dir(key))
+            result = window.result if window else read_review(review_dir(key), self.state["reviews"].get(key) or {})
             for f in result["followups"]:
                 if f.get("url") in replied:
                     f["reopened"] = True
@@ -4681,14 +4990,19 @@ class PRReviewerApp(rumps.App):
     def show_prompt(self, _):
         if self.prompt_window is None:
             self.prompt_window = PromptWindow()
-        self.prompt_window.update(review_agents(self.config))  # from the files: what the next review gets
+        self.prompt_window.update(review_agents(self.config), harness.selected(self.config))
         self.prompt_window.show()
 
     def show_stats(self, _):
         if self.stats_window is None:
-            self.stats_window = stats_view.StatsWindow()
-        self.stats_window.update(history.load(history_path()), self.config.get("monthly_budget_usd"), self._month_spent())
+            self.stats_window = stats_view.StatsWindow(harness.selected(self.config))
+        self._update_stats()
         self.stats_window.show()
+
+    def _update_stats(self):
+        events = history.load(history_path())
+        self.stats_window.update(events, budgets={p: self.config.get(k) for p, k in harness.BUDGET_KEYS.items()},
+                                 spending={p: self._month_spent(p, events) for p in harness.NAMES})
 
     def _discard_review(self, key):
         session = (self.state["reviews"].get(key) or {}).get("session")
@@ -4726,18 +5040,18 @@ class PRReviewerApp(rumps.App):
         """Review any PR, e.g. one in a repo I don't track, a draft, or one that the author lists leave out."""
         clip = (NSPasteboard.generalPasteboard().stringForType_(NSPasteboardTypeString) or "").strip()
         response = rumps.Window(
-            "Paste its URL, or owner/repo#123.", "Review a PR", default_text=clip if parse_pr(clip) else "",
-            ok="Review", cancel="Cancel", dimensions=(360, 24),
+            "Paste its URL, or owner/repo#123. After it, if you like, say what to look at as well.", "Review a PR",
+            default_text=clip if parse_pr(clip) else "", ok="Review", cancel="Cancel", dimensions=(360, 24),
         ).run()
         if response.clicked != 1:
             return
-        key = parse_pr(response.text)
+        key, focus = split_focus(response.text)
         if not key:
             rumps.alert("Not a PR", "Expected e.g. https://github.com/owner/repo/pull/123")
             return
-        threading.Thread(target=self._fetch_pr_worker, args=(key,), daemon=True).start()
+        threading.Thread(target=self._fetch_pr_worker, args=(key, focus), daemon=True).start()
 
-    def _fetch_pr_worker(self, key):
+    def _fetch_pr_worker(self, key, focus=None):
         pr, error = None, None
         try:
             self._sign_in()
@@ -4746,9 +5060,9 @@ class PRReviewerApp(rumps.App):
             error = http_error_text(e)
         except Exception as e:
             error = str(e)
-        AppHelper.callAfter(self._got_pr, key, pr, error)
+        AppHelper.callAfter(self._got_pr, key, pr, error, focus)
 
-    def _got_pr(self, key, pr, error):
+    def _got_pr(self, key, pr, error, focus=None):
         if error or pr is None:
             rumps.alert(f"Can't review {key}", error or "It isn't open, or it can't be found.")
             return
@@ -4768,7 +5082,7 @@ class PRReviewerApp(rumps.App):
             self.state["custom"].append(key)  # not listed with a Review button: list it in To review
         if key in self.state["custom"]:
             self.custom_prs[key] = pr
-        self._start_review(key)
+        self._start_review(key, **({"focus": focus} if focus else {}))
 
     def remove(self, key):
         """The Remove button of a PR from "Review a PR…", or of one whose author the list in use leaves out: takes
@@ -4778,7 +5092,7 @@ class PRReviewerApp(rumps.App):
         self._remove(key)
 
     def _confirm_remove(self, key):
-        if rumps.alert(f"Remove {key}?", "Its Cursor review is stopped, or moves to Past reviews. Nothing is pushed.",
+        if rumps.alert(f"Remove {key}?", "Its review is stopped, or moves to Past reviews. Nothing is pushed.",
                        ok="Remove", cancel="Cancel") == 1:
             self._remove(key)
 
@@ -4804,27 +5118,31 @@ class PRReviewerApp(rumps.App):
     def show_settings(self, _=None, focus=None):
         if self.settings_window is None:
             self.settings_window = settings_view.SettingsWindow(self)
-        fetch_models = not self.models_loading
-        self.models_loading = True
+        self._fetch_models(harness.selected(self.config))
         self._update_settings(self._groups()[0])
         clip = (NSPasteboard.generalPasteboard().stringForType_(NSPasteboardTypeString) or "").strip()
         r = parse_repo(clip)
         new = r and repo_key(r).lower() not in {repo_key(x).lower() for x in self.repos}
         self.settings_window.show(suggest=clip if new else None, focus=focus)
-        if fetch_models:
-            threading.Thread(target=self._models_worker, daemon=True).start()
 
-    def _models_worker(self):
+    def _fetch_models(self, provider):
+        if provider not in self.models_loading:
+            self.models_loading.add(provider)
+            threading.Thread(target=self._models_worker, args=(provider,), daemon=True).start()
+
+    def _models_worker(self, provider):
         try:
-            models = cursor_review.models()
+            models = harness.RUNNERS[provider].models()
         except RuntimeError as error:
-            AppHelper.callAfter(self._got_models, [], str(error))
+            AppHelper.callAfter(self._got_models, provider, [], str(error))
         else:
-            AppHelper.callAfter(self._got_models, models, None)
+            AppHelper.callAfter(self._got_models, provider, models, None)
 
-    def _got_models(self, models, error):
-        self.models, self.models_error, self.models_loading = models, error, False
-        self._update_settings(self._groups()[0])
+    def _got_models(self, provider, models, error):
+        self.models[provider] = models, error
+        self.models_loading.discard(provider)
+        if self.settings_window is not None and provider == harness.selected(self.config):
+            self._update_settings(self._groups()[0])
 
     def _update_settings(self, to_review):
         repos = []
@@ -4834,11 +5152,40 @@ class PRReviewerApp(rumps.App):
             if admins:
                 detail += f' · {len(admins)} admin{"s" if len(admins) != 1 else ""}'
             repos.append((repo_key(r), detail, led_image(rgb), ", ".join(admins)))
+        provider = harness.selected(self.config)
+        models, error = self.models.get(provider, ([], None))
         self.settings_window.update(self.config, repos, self.month_spent, self._budget_share(),
-                                    (cursor_review.default_model(), self.models),
+                                    (harness.RUNNERS[provider].default_model(), models),
                                     {f"prr-{source}": rgb for source, rgb in agent_colors(self.config).items()},
-                                    model_status="Loading models from Cursor CLI…" if self.models_loading
-                                    else self.models_error)
+                                    model_status=f"Loading models from {harness.NAMES[provider]} CLI…"
+                                    if provider in self.models_loading else error)
+
+    def set_harness(self, provider):
+        if provider not in harness.NAMES:
+            return "Choose Copilot or Cursor."
+        if locked := self._config_locked():
+            return locked
+        self.config["harness"] = provider
+        self._save_config()
+        self._refresh_harness()
+        self._render()
+
+    def _refresh_harness(self):
+        provider = harness.selected(self.config)
+        if self.settings_window is not None:
+            self._fetch_models(provider)
+        if self.prompt_window and self.prompt_window.window.isVisible():
+            self.prompt_window.update(review_agents(self.config), provider)
+        for key in self.windows:
+            self._explanation_changed(key)
+
+    def set_copilot_option(self, name, value):
+        if value not in harness.COPILOT_CHOICES[name][0]:
+            return "Invalid Copilot option."
+        if locked := self._config_locked():
+            return locked
+        self.config[name] = value
+        self._save_config()
 
     # settings: each returns an error message, or None once it's saved
 
@@ -4890,7 +5237,7 @@ class PRReviewerApp(rumps.App):
         if name == "approve" and on:
             if rumps.alert(
                 "Approve automatically?",
-                "Every finished review in To review that found nothing to comment on, or whose comments Cursor all "
+                "Every finished review in To review that found nothing to comment on, or whose comments were all "
                 "dropped, will be approved without asking.",
                 ok="Turn on", cancel="Cancel",
             ) != 1:
@@ -4936,13 +5283,14 @@ class PRReviewerApp(rumps.App):
         try:
             budget = parse_budget(text)
         except ValueError:
-            return "Not an amount in dollars. Expected e.g. 50, or nothing for no limit."
+            return "Not a positive budget. Expected e.g. 50, or nothing for no limit."
         if locked := self._config_locked():
             return locked
+        name = harness.BUDGET_KEYS[harness.selected(self.config)]
         if budget is None:
-            self.config.pop("monthly_budget_usd", None)
+            self.config.pop(name, None)
         else:
-            self.config["monthly_budget_usd"] = budget
+            self.config[name] = budget
         self._save_config()
         self._render()
 
@@ -5019,6 +5367,9 @@ def self_check():
     prompts and agents the reviews need are there. Touches no config. Exits non-zero with what's missing."""
     expected = [cursor_review.PROMPT_PATH, cursor_review.RECHECK_PROMPT_PATH, explainer.PROMPT_PATH]
     expected += [os.path.join(cursor_review.AGENTS_DIR, name + ".md") for name in cursor_review.SUBAGENTS]
+    expected += [copilot_review.PROMPT_PATH, copilot_review.RECHECK_PROMPT_PATH, copilot_review.EXPLAIN_PROMPT_PATH]
+    expected += [os.path.join(copilot_review.AGENTS_DIR, name + copilot_review.AGENT_SUFFIX)
+                 for name in cursor_review.SUBAGENTS]
     missing = [p for p in expected if not os.path.isfile(p)]
     if missing:
         sys.exit("Missing from this build:\n" + "\n".join(missing))
@@ -5084,15 +5435,62 @@ def cli(argv):
     admins.add_argument("repo", metavar="REPO", help="repo URL or owner/repo")
     admins.add_argument("logins", nargs="*", metavar="LOGIN", help="GitHub login")
     admins.add_argument("-r", "--remove", action="store_true", help="remove the logins instead of adding them")
+    profile_cmd = commands.add_parser(
+        "profile", help="show or edit what Cursor is told about a repo's review rules",
+        description="A repo's profile holds what can't be worked out from the repo: the globs of its own review "
+        "rules (read on the base branch, so the PR can't change them), globs that decide what kind a changed "
+        "file is (source, test, docs, config, lock-or-generated or asset), and the Jira fields that hold its "
+        "acceptance criteria. Without options: show it. "
+        "Exits with status 1 if the repo isn't tracked.",
+        epilog="examples:\n  pr_reviewer profile owner/repo\n  pr_reviewer profile owner/repo --rules 'docs/review/*.md'\n"
+        "  pr_reviewer profile owner/repo --kind test 'spec/**'\n"
+        "  pr_reviewer profile owner/repo --jira-field customfield_10042\n"
+        "  pr_reviewer profile owner/repo --check 'src/widgets/*/index.ts' 'app/wiring.ts' 'Wire the widget in.' "
+        "--status added\n"
+        "  pr_reviewer profile owner/repo --rules 'docs/review/*.md' --remove",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    profile_cmd.add_argument("repo", metavar="REPO", help="repo URL or owner/repo")
+    profile_cmd.add_argument("--rules", nargs="+", metavar="GLOB", default=[],
+                             help="globs of the repo's own review rules")
+    profile_cmd.add_argument("--kind", nargs=2, action="append", metavar=("KIND", "GLOB"), default=[],
+                             help="a glob for files of this kind")
+    profile_cmd.add_argument("--check", nargs=3, action="append", metavar=("WHEN", "REQUIRE", "MESSAGE"), default=[],
+                             help="a file-list check: when files matching the WHEN globs change, files matching the "
+                             "REQUIRE globs must change too (globs separated by commas)")
+    profile_cmd.add_argument("--status", choices=list(file_checks.STATUSES), default="any",
+                             help="for --check: what has to happen to the WHEN files (default: any change)")
+    profile_cmd.add_argument("--severity", choices=list(file_checks.SEVERITIES), default="SHOULD-FIX",
+                             help="for --check: the level of its comment (default: SHOULD-FIX)")
+    profile_cmd.add_argument("--title", metavar="TITLE", help="for --check: the heading of its comment")
+    profile_cmd.add_argument("--jira-field", nargs="+", metavar="FIELD", default=[],
+                             help="Jira fields that hold the repo's acceptance criteria, e.g. customfield_10042")
+    profile_cmd.add_argument("-r", "--remove", action="store_true", help="remove them instead of adding them")
+    agent_model_cmd = commands.add_parser(
+        "agent-model", help="show or set the model a check runs on",
+        description="A check (a subagent) runs on the review's model unless it has one of its own, e.g. a cheaper one "
+        "for the simplicity check. It's set for the selected harness, or the one given with --harness. Without a model: "
+        "show it. The model is written into the run's copy of the check, never into the app's files. Applies to "
+        "reviews; a re-check runs on the review's model.",
+        epilog="examples:\n  pr_reviewer agent-model\n  pr_reviewer agent-model prr-simplicity claude-haiku-4.5\n"
+        "  pr_reviewer agent-model prr-verify claude-opus-5[effort=high]\n  pr_reviewer agent-model prr-simplicity --off",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    agent_model_cmd.add_argument("agent", nargs="?", choices=cursor_review.SUBAGENTS, metavar="AGENT",
+                                 help="a check: " + ", ".join(cursor_review.SUBAGENTS))
+    agent_model_cmd.add_argument("model", nargs="?", metavar="MODEL", help="its model id")
+    agent_model_cmd.add_argument("--off", action="store_true", help="back to the review's model")
+    agent_model_cmd.add_argument("--harness", choices=harness.NAMES, help="override the harness from Settings")
     budget = commands.add_parser(
         "budget", help="show or set the monthly budget, in dollars",
-        description="Dollars Cursor reviews may cost per calendar month, as Cursor's usage events show. Once it's "
-        "used up, no new review starts. Without a number: show the budget and this month's spending.",
+        description="The monthly limit for the selected harness: dollars for Cursor, AI credits for Copilot. "
+        "Without a number: show the budget and this month's spending.",
         epilog="examples:\n  pr_reviewer budget\n  pr_reviewer budget 50\n  pr_reviewer budget --off",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    budget.add_argument("credits", nargs="?", metavar="USD", help="the new budget")
+    budget.add_argument("credits", nargs="?", metavar="AMOUNT", help="the new budget in USD or AIC")
     budget.add_argument("--off", action="store_true", help="remove the budget: no limit")
+    budget.add_argument("--harness", choices=harness.NAMES, help="override the harness from Settings for this command")
     admin_key = commands.add_parser(
         "admin-key", help="keep the Cursor admin API key the costs are read with",
         description="Cursor CLI doesn't say what a run cost. The team's admin API does, hours later, with a team "
@@ -5104,10 +5502,11 @@ def cli(argv):
                         description="Ask the admin API for the usage events of the runs whose cost isn't settled, "
                         "and show what it found for each.")
     stats = commands.add_parser("stats", help="show what the reviews cost, and the reviewed PRs",
-                                description="What Cursor reviews cost today, this week, this month and in "
-                                "all, then by model, then every reviewed PR with its review rounds.",
+                                description="Costs for the selected harness today, this week, this month and in "
+                                "all, then by model and by PR with its review rounds.",
                                 epilog=f"History: {history_path()}")
     stats.add_argument("--model", help="only the reviews that used this model, e.g. claude-opus-5")
+    stats.add_argument("--harness", choices=harness.NAMES, help="override the harness from Settings for this command")
     commands.add_parser("list", help="show tracked repos, their admins and the author lists",
                         description="Print the tracked repos with their admins, then the allow and block lists.")
     commands.add_parser("help", help="show this help and every command's parameters")
@@ -5127,8 +5526,11 @@ def cli(argv):
     repos = config["repos"]
 
     if args.command == "budget":
+        provider = args.harness or harness.selected(config)
+        fmt = partial(harness.format_cost, provider)
+        budget_key = harness.BUDGET_KEYS[provider]
         if args.off:
-            config.pop("monthly_budget_usd", None)
+            config.pop(budget_key, None)
             save_config(config)
         elif args.credits is not None:
             try:
@@ -5136,13 +5538,13 @@ def cli(argv):
             except ValueError:
                 credits = None
             if credits is None:
-                sys.exit("Expected a positive amount in dollars, or --off")
-            config["monthly_budget_usd"] = credits
+                sys.exit("Expected a positive budget or --off")
+            config[budget_key] = credits
             save_config(config)
-        spent = history.spending(history.load(history_path()))[2][1]
-        limit = config.get("monthly_budget_usd")
-        print(f"{usage.money(limit)} a month, {usage.money(spent)} used" if limit is not None
-              else f"No limit, {usage.money(spent)} used this month")
+        spent = history.spending(history.for_harness(history.load(history_path()), provider))[2][1]
+        limit = config.get(budget_key)
+        print(f"{fmt(limit)} a month, {fmt(spent)} used" if limit is not None
+              else f"No limit, {fmt(spent)} used this month")
         return
 
     if args.command == "admin-key":
@@ -5177,22 +5579,29 @@ def cli(argv):
         return
 
     if args.command == "stats":
-        events = history.load(history_path())
+        provider = args.harness or harness.selected(config)
+        fmt = partial(harness.format_cost, provider)
+        all_events = history.load(history_path())
+        events = history.for_harness(all_events, provider)
         models = history.by_model(events, 0)
         if args.model:
             if args.model not in dict(models):
                 sys.exit(f'No reviews with {args.model}. Models used: {", ".join(m for m, _ in models) or "none"}')
             events = history.with_model(events, args.model)
         for label, credits, reviews in history.spending(events):
-            print(f'{label:<11}{usage.money(credits):>10}   {reviews} review{"s" if reviews != 1 else ""}')
+            print(f'{label:<11}{fmt(credits):>10}   {reviews} review{"s" if reviews != 1 else ""}')
         if not args.model:
             print()
             for model, credits in models:
-                print(f"{model:<20}{usage.money(credits):>10}")
-        for pr in history.by_pr(events):
+                print(f"{model:<20}{fmt(credits):>10}")
+        if provider == "copilot":
+            print("\nBy agent:")
+            for agent, credits in history.by_agent(events, 0):
+                print(f"{agent:<24}{fmt(credits):>10}")
+        for pr in history.by_pr(all_events, provider=provider, model=args.model):
             n = len(pr["rounds"])
             print(f'\n{pr["key"]} {pr["title"]}\n  {pr["author"]} · {n} round{"s" if n != 1 else ""} · '
-                  f'{usage.money(pr["credits"])}' + (f' · {history.tokens_text(pr["tokens"])} tokens' if pr["tokens"] else ""))
+                  f'{fmt(pr["credits"])}' + (f' · {history.tokens_text(pr["tokens"])} tokens' if pr["tokens"] else ""))
             for r in pr["rounds"]:
                 print(f'  Round {r["number"]}: {history.round_text(r)}')
         return
@@ -5200,6 +5609,8 @@ def cli(argv):
     if args.command == "list":
         for r in repos:
             print(repo_key(r) + (f'  admins: {", ".join(r["admins"])}' if r.get("admins") else ""))
+            for line in repo_profiles.lines(r.get("profile")):
+                print(f"  {line}")
         print(f'filter: {config["author_filter"]}')
         print(f'allow: {", ".join(config["allow"]) or "(everyone)"}')
         print(f'block: {", ".join(config["block"]) or "(nobody)"}')
@@ -5238,6 +5649,53 @@ def cli(argv):
         if changes:
             save_config(config)
         print(", ".join(logins) or "(none)")
+        return
+
+    if args.command == "agent-model":
+        provider = args.harness or harness.selected(config)
+        key = harness.AGENT_MODEL_KEYS[provider]
+        own = dict(config.get(key) or {})
+        if args.agent and (args.model or args.off):
+            if args.off:
+                own.pop(args.agent, None)
+            else:
+                if not agent_models.valid(args.model):
+                    sys.exit(f'"{args.model}" isn\'t a model id: expected e.g. claude-opus-5 or claude-opus-5[effort=high]')
+                try:
+                    offered = harness.RUNNERS[provider].models()
+                except RuntimeError as e:
+                    print(f"Couldn't check the model against {harness.NAMES[provider]}'s list: {e}", file=sys.stderr)
+                else:
+                    if args.model.split("[")[0] not in offered:
+                        sys.exit(f'{harness.NAMES[provider]} doesn\'t offer "{args.model}". It offers: '
+                                 + ", ".join(offered))
+                own[args.agent] = args.model.strip()
+            config[key] = own
+            save_config(config)
+        shown = {a: own[a] for a in cursor_review.SUBAGENTS if a in own and (not args.agent or a == args.agent)}
+        print("\n".join(f"{a}: {model}" for a, model in shown.items()) or "(the review's model)")
+        return
+
+    if args.command == "profile":
+        r = parse_repo(args.repo)
+        match = r and find_repo(repos, repo_key(r))
+        if not match:
+            sys.exit(f"Not tracked: {args.repo}")
+        if args.rules or args.kind or args.jira_field or args.check:
+            try:
+                rules = [dict({"when": context_files.split_globs(when), "require": context_files.split_globs(need),
+                               "message": message, "status": args.status, "severity": args.severity},
+                              **({"title": args.title} if args.title else {})) for when, need, message in args.check]
+                edited = repo_profiles.edit(match.get("profile"), args.rules, [tuple(k) for k in args.kind],
+                                            args.remove, args.jira_field, rules)
+            except ValueError as e:
+                sys.exit(str(e))
+            if edited:
+                match["profile"] = edited
+            else:
+                match.pop("profile", None)
+            save_config(config)
+        print("\n".join(repo_profiles.lines(match.get("profile"))) or "(empty)")
         return
 
     if args.command == "add":

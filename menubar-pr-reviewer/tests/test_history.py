@@ -13,7 +13,7 @@ def at(day, hour=10):
 
 
 def review(key, day, credits, **extra):
-    return {"event": "review", "key": key, "at": at(day), "credits": credits, "status": "done", **extra}
+    return {"event": "review", "key": key, "at": at(day), "credits": credits, "status": "done", "session": None, **extra}
 
 
 EVENTS = [
@@ -163,11 +163,11 @@ def test_explanations_and_rechecks_count_in_the_spending_but_arent_reviews():
     events = [
         review("acme/web#1", (10, 9), 10, comments=2, model="claude-sonnet-5.5", models=[["claude-sonnet-5.5", 10]]),
         {"event": "explain", "key": "acme/web#1", "at": at((10, 9), 11), "credits": 0.5, "status": "done",
-         "agents": [["Explanations", 0.5]], "models": [["gpt-6.2-sol", 0.5]], "model": "gpt-6.2-sol"},
+         "session": None, "models": [["gpt-6.2-sol", 0.5]], "model": "gpt-6.2-sol"},
         {"event": "explain", "key": "acme/web#1", "at": at((10, 9), 11), "credits": 0.75, "status": "done",
-         "agents": [["Explanations", 0.75]], "models": [["gpt-6.2-sol", 0.75]], "model": "gpt-6.2-sol"},
+         "session": None, "models": [["gpt-6.2-sol", 0.75]], "model": "gpt-6.2-sol"},
         {"event": "recheck", "key": "acme/web#1", "at": at((10, 9), 12), "credits": 2, "status": "done",
-         "agents": [["Verification", 2]], "models": [["claude-sonnet-5.5", 2]], "model": "claude-sonnet-5.5"},
+         "session": None, "models": [["claude-sonnet-5.5", 2]], "model": "claude-sonnet-5.5"},
     ]
     assert history.spending(events, NOW)[0] == ("Today", 13.25, 1)
     assert dict(history.by_agent(events, 0)) == {"Reviews": 10, "Re-checks": 2, "Explanations": 1.25}
@@ -176,3 +176,25 @@ def test_explanations_and_rechecks_count_in_the_spending_but_arent_reviews():
     pr, = history.by_pr(events)
     assert pr["credits"] == 13.25
     assert history.round_text(pr["rounds"][0]).endswith("2 explanations ($1.25), 1 re-check ($2.00)")
+
+
+def test_mixed_harness_rounds_keep_original_round_numbers_and_separate_units():
+    key = "acme/web#8"
+    legacy = dict(review(key, (10, 2), 25, agents=[["Technical correctness", 20]], effort="high"))
+    del legacy["session"]
+    cursor = review(key, (10, 5), 4, review_id="cursor-round")
+    other = review(key, (10, 7), 2, review_id="another-round")
+    followup = {"event": "recheck", "at": at((10, 8)), "key": key, "review_id": "cursor-round",
+                "harness": "copilot", "credits": 6, "agents": [["Verification", 6]]}
+    events = [legacy, cursor, other, followup]
+    copilot = history.for_harness(events, "copilot")
+    assert history.spending(copilot, NOW)[2] == ("This month", 31, 1)
+    assert dict(history.by_agent(copilot, 0)) == {
+        "Technical correctness": 20, "Verification": 6, "Not broken down": 5}
+    [pr] = history.by_pr(events, provider="copilot")
+    assert pr["credits"] == 31 and [r["number"] for r in pr["rounds"]] == [1, 2]
+    assert "high" in history.round_text(pr["rounds"][0])
+    assert "Follow-ups only" in history.round_text(pr["rounds"][1])
+    assert "6.0 AIC" in history.round_text(pr["rounds"][1])
+    [pr] = history.by_pr(events, provider="cursor")
+    assert pr["credits"] == 6 and [r["number"] for r in pr["rounds"]] == [2, 3]

@@ -42,9 +42,10 @@ from AppKit import (
     NSWindowStyleMaskResizable,
     NSWindowStyleMaskTitled,
 )
-from Foundation import NSMakePoint, NSMakeRect, NSMakeSize, NSObject
+from Foundation import NSMakePoint, NSMakeRect, NSMakeSize, NSMaxX, NSObject
 
 import history
+import harness
 
 WIDTH = 760
 MARGIN = 20
@@ -103,7 +104,8 @@ class TileView(NSView):
     its period; the picked one has an outline."""
 
     @objc.python_method
-    def setup(self, title, credits, detail, budget=None, selected=False, on_click=None):
+    def setup(self, title, credits, detail, budget=None, selected=False, on_click=None, provider="cursor"):
+        self.provider = provider
         """budget: (fraction used, label, status color or None) or None."""
         self.title, self.credits, self.detail, self.budget = title, credits, detail, budget
         self.selected, self.on_click = selected, on_click
@@ -138,7 +140,7 @@ class TileView(NSView):
             outline.stroke()
         secondary = NSColor.secondaryLabelColor()
         _text(self.title, 11, secondary).drawAtPoint_(NSMakePoint(12, 10))
-        value = _text(f"${self.credits:,.2f}", 22, None, NSFontWeightSemibold, digits=True)
+        value = _text(harness.format_cost(self.provider, self.credits), 22, None, NSFontWeightSemibold, digits=True)
         value.drawAtPoint_(NSMakePoint(12, 26))
         _text(self.detail, 11, secondary).drawAtPoint_(NSMakePoint(12, 58))
         if self.budget:
@@ -163,7 +165,8 @@ class DailyChartView(NSView):
     LEFT, RIGHT, TOP, BOTTOM = 44, 6, 8, 22
 
     @objc.python_method
-    def setup(self, days, since=None):
+    def setup(self, days, since=None, provider="cursor"):
+        self.provider = provider
         """days: [(date, dollars, reviews)], oldest first. since: the first day of the picked period, or None."""
         self.days, self.since = days, since
         self.removeAllToolTips()
@@ -178,7 +181,8 @@ class DailyChartView(NSView):
         slot = (self.bounds().size.width - self.LEFT - self.RIGHT) / len(self.days)
         i = min(max(int((point[0] - self.LEFT) // slot), 0), len(self.days) - 1)
         day, credits, reviews = self.days[i]
-        return f'{day.strftime("%a %-d %b")}: ${credits:,.2f}, {reviews} review{"s" if reviews != 1 else ""}'
+        return (f'{day.strftime("%a %-d %b")}: {harness.format_cost(self.provider, credits)}, '
+                f'{reviews} review{"s" if reviews != 1 else ""}')
 
     def isFlipped(self):
         return True
@@ -217,7 +221,8 @@ class BarsView(NSView):
     ROW, LABEL_W, VALUE_W = 26, 160, 70
 
     @objc.python_method
-    def setup(self, agents):
+    def setup(self, agents, provider="cursor"):
+        self.provider = provider
         """agents: [(label, dollars)]"""
         self.agents = agents
 
@@ -235,7 +240,7 @@ class BarsView(NSView):
             w = max(2, bar_max * credits / top)
             SERIES.set()
             _bar(self.LABEL_W, y + 8, w, self.ROW - 16, 4, top=False)
-            value = _text(f"${credits:,.2f}", 11, NSColor.secondaryLabelColor(), digits=True)
+            value = _text(harness.format_cost(self.provider, credits), 11, NSColor.secondaryLabelColor(), digits=True)
             value.drawAtPoint_(NSMakePoint(self.LABEL_W + w + 8, y + (self.ROW - value.size().height) / 2))
 
 
@@ -272,7 +277,7 @@ class _Target(NSObject):
 class StatsWindow:
     HEIGHT = 760
 
-    def __init__(self):
+    def __init__(self, provider="cursor"):
         self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, WIDTH, self.HEIGHT),
             NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable,
@@ -310,19 +315,43 @@ class StatsWindow:
         self.model_popup.setTarget_(self.model_target)
         self.model_popup.setAction_("fire:")
         view.addSubview_(self.model_popup)
+        self.provider = provider
+        self.provider_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(
+            NSMakeRect(NSMaxX(self.model_popup.frame()) + 10, 12, 125, close.frame().size.height), False)
+        self.provider_popup.addItemsWithTitles_(list(harness.NAMES.values()))
+        self.provider_popup.selectItemAtIndex_(list(harness.NAMES).index(provider))
+        self.provider_popup.setAutoresizingMask_(NSViewMaxYMargin)
+        self.provider_target = _Target.alloc().init()
+        self.provider_target.callback = self._pick_provider
+        self.provider_popup.setTarget_(self.provider_target)
+        self.provider_popup.setAction_("fire:")
+        view.addSubview_(self.provider_popup)
         self.model = None  # None: every model
         self.period = "This month"  # the tile picked: the period of the agent and model charts
         self.data = None
 
-    def update(self, events, budget=None, month_spent=None, now=None):
+    def update(self, events, budget=None, month_spent=None, now=None, *, budgets=None, spending=None):
         """budget: dollars a month, or None. month_spent: this month's cost, running reviews included."""
-        self.data = (events, budget, month_spent, now)
+        data = (events, budgets or {"cursor": budget}, spending or {"cursor": month_spent}, now)
+        if self.data == data:
+            return
+        keep_scroll = self.data is not None and self.window.isVisible()
+        self.data = data
+        self._fill_models()
+        self._render(keep_scroll=keep_scroll)
+
+    def _fill_models(self):
+        events = history.for_harness(self.data[0], self.provider)
         models = [model for model, _ in history.by_model(events, 0)]
         if self.model not in models:
             self.model = None
         self.model_popup.removeAllItems()
         self.model_popup.addItemsWithTitles_(["All models"] + models)
         self.model_popup.selectItemAtIndex_(models.index(self.model) + 1 if self.model else 0)
+    def _pick_provider(self):
+        self.provider = list(harness.NAMES)[self.provider_popup.indexOfSelectedItem()]
+        self.model = None
+        self._fill_models()
         self._render()
 
     def _pick_model(self):
@@ -337,7 +366,11 @@ class StatsWindow:
     def _render(self, keep_scroll=False):
         """The statistics of every review, or of the ones that used the picked model."""
         scrolled = self.scroll.contentView().bounds().origin if keep_scroll else NSMakePoint(0, 0)
-        events, budget, month_spent, now = self.data
+        all_events, budgets, spending, now = self.data
+        provider = self.provider
+        fmt = lambda value: harness.format_cost(provider, value)
+        budget, month_spent = budgets.get(provider), spending.get(provider)
+        events = history.for_harness(all_events, provider)
         if self.model:
             events = history.with_model(events, self.model)
             month_spent = None  # running reviews' models aren't known yet
@@ -364,7 +397,7 @@ class StatsWindow:
         if month_spent is None:
             month_spent = spending[2][1]
         running = month_spent - spending[2][1]  # what running reviews have spent so far: they started recently
-        heading("Spent on reviews" + (f" with {self.model}" if self.model else ""), 15)
+        heading(f"Spent on {harness.NAMES[provider]} reviews" + (f" with {self.model}" if self.model else ""), 15)
         gap = 12
         tile_w = (inner - 3 * gap) / 4
         for i, (label, credits, reviews) in enumerate(spending):
@@ -376,10 +409,10 @@ class StatsWindow:
                 if budget and not self.model:  # the budget is for every model
                     fraction = month_spent / budget
                     status = CRITICAL if fraction >= 1 else WARNING if fraction >= 0.8 else None
-                    word = "⚠︎ Over budget" if fraction >= 1 else f"{fraction:.0%} of ${budget:g}"
+                    word = "⚠︎ Over budget" if fraction >= 1 else f"{fraction:.0%} of {fmt(budget)}"
                     meter = (fraction, ("⚠︎ " if status is WARNING else "") + word, status)
             tile.setup(label, credits, detail, meter, selected=label == self.period,
-                       on_click=lambda label=label: self._pick_period(label))
+                       on_click=lambda label=label: self._pick_period(label), provider=provider)
             doc.addSubview_(tile)
         y += 96 + 28
 
@@ -388,15 +421,15 @@ class StatsWindow:
         # cost per day
         heading("Per day, the last 30 days")
         chart = DailyChartView.alloc().initWithFrame_(NSMakeRect(MARGIN, y, inner, 170))
-        chart.setup(history.daily(events, 30, now), datetime.fromtimestamp(since).date() if since else None)
+        chart.setup(history.daily(events, 30, now), datetime.fromtimestamp(since).date() if since else None, provider)
         add(chart, 170)
 
         # cost per kind of run
-        heading(f"{self.period}, by kind of run")
+        heading(f"{self.period}, " + ("by agent" if provider == "copilot" else "by kind of run"))
         agents = history.by_agent(events, since)
         if agents:
             bars = BarsView.alloc().initWithFrame_(NSMakeRect(0, 0, inner, 10))
-            bars.setup(agents)
+            bars.setup(agents, provider)
             add(bars, len(agents) * BarsView.ROW)
         else:
             add(NSTextField.labelWithString_(
@@ -407,18 +440,18 @@ class StatsWindow:
         if models and not self.model:
             heading(f"{self.period}, by model")
             bars = BarsView.alloc().initWithFrame_(NSMakeRect(0, 0, inner, 10))
-            bars.setup(models)
+            bars.setup(models, provider)
             add(bars, len(models) * BarsView.ROW)
 
         # the reviewed PRs
-        prs = history.by_pr(events, since)
+        prs = history.by_pr(all_events, since, provider, self.model)
         heading(f"{self.period}, reviewed PRs ({len(prs)})")
         text = NSTextView.alloc().initWithFrame_(NSMakeRect(MARGIN, y, inner, 100))
         text.setEditable_(False)
         text.setDrawsBackground_(False)
         text.setTextContainerInset_(NSMakeSize(0, 0))
         text.textContainer().setLineFragmentPadding_(0)
-        text.textStorage().setAttributedString_(self._pr_list(prs, self.period))
+        text.textStorage().setAttributedString_(self._pr_list(prs, self.period, provider))
         layout = text.layoutManager()
         layout.ensureLayoutForTextContainer_(text.textContainer())
         height = layout.usedRectForTextContainer_(text.textContainer()).size.height + 4
@@ -431,7 +464,7 @@ class StatsWindow:
         doc.scrollPoint_(scrolled)
 
     @staticmethod
-    def _pr_list(prs, period):
+    def _pr_list(prs, period, provider="cursor"):
         secondary = NSColor.secondaryLabelColor()
         indented = NSMutableParagraphStyle.alloc().init()
         indented.setFirstLineHeadIndent_(14)
@@ -451,7 +484,7 @@ class StatsWindow:
             n = len(pr["rounds"])
             add(("\n" if i else "") + f'#{pr["key"].split("#")[1]} {pr["title"]}\n', 13, None, NSFontWeightSemibold)
             details = [pr["key"].split("#")[0], pr["author"], f'{n} round{"s" if n != 1 else ""}',
-                       f'${pr["credits"]:,.2f}']
+                       harness.format_cost(provider, pr["credits"])]
             if pr["tokens"]:
                 details.append(f'{history.tokens_text(pr["tokens"])} tokens')
             add(" · ".join(d for d in details if d) + "\n", 11, secondary)

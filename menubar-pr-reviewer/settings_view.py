@@ -41,7 +41,7 @@ from Foundation import NSMakePoint, NSMakeRect, NSMakeSize, NSObject
 
 import cursor_review
 import flow
-import usage
+import harness
 from stats_view import FlippedView, screen_room
 
 WIDTH = 600
@@ -67,13 +67,13 @@ AUTOMATION = (  # in the order a review goes through them
     ("review", "Review automatically", "PRs in To review, once the wait is over"),
     ("explain", "Explain comments automatically",
      "Finished reviews' comments without a current explanation, also after a re-check or an edit, at the usual cost"),
-    ("recheck", "Re-check with Cursor automatically",
+    ("recheck", "Re-check automatically",
      f"When the explainer disagrees, up to {flow.AUTO_ROUNDS} rounds per comment, at the usual cost. With both on: "
      "until they agree"),
     ("push", "Push comments automatically",
      "An automatic review's comments, once the explainer agrees with every one. Needs Explain and Re-check on"),
     ("approve", "Approve when there are no comments",
-     "Finished reviews in To review that found nothing, or whose comments Cursor all dropped"),
+     "Finished reviews in To review that found nothing, or whose comments were all dropped"),
 )
 
 
@@ -164,8 +164,27 @@ class SettingsWindow:
         self.window.setContentView_(self.scroll)
         self.content_height = None  # the settings' height, as last laid out
 
-        self.headings = {name: self._heading(name) for name in ("Repositories", "Pull requests", "Cursor reviews",
+        self.headings = {name: self._heading(name) for name in ("Repositories", "Pull requests", "Reviews",
                                                                  "Automation", "Explanations")}
+        self.harness_label = _label("Harness:")
+        self.harness_label.setAlignment_(NSTextAlignmentRight)
+        self.harness_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, 160, 25), False)
+        self.harness_popup.addItemsWithTitles_(list(harness.NAMES.values()))
+        self._on(self.harness_popup, self._pick_harness)
+        self.harness_hint = _label("", 11, NSColor.systemRedColor(), wrap=True)
+        for view in (self.harness_label, self.harness_popup, self.harness_hint):
+            self.view.addSubview_(view)
+        self.copilot_controls = {}
+        for name, (choices, _) in harness.COPILOT_CHOICES.items():
+            label = _label("Thinking effort:" if name.endswith("_effort") else "Context window:")
+            label.setAlignment_(NSTextAlignmentRight)
+            popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, 160, 25), False)
+            popup.addItemsWithTitles_([{"default": "Standard", "long_context": "Long context"}.get(c, c.title())
+                                       for c in choices])
+            self._on(popup, lambda name=name: self._pick_copilot_option(name))
+            self.copilot_controls[name] = (label, popup, 160)
+            self.view.addSubview_(label)
+            self.view.addSubview_(popup)
         self.repo_box = BoxView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH - 2 * MARGIN, REPO_ROW))
         self.view.addSubview_(self.repo_box)
         self.repo_field = NSTextField.textFieldWithString_("")
@@ -325,6 +344,16 @@ class SettingsWindow:
             hint(f["hint"], CONTROL_X, CONTROL_W)
             y += 10
 
+        def popups(rows):
+            nonlocal y
+            for label, popup, width in rows:
+                place(label, MARGIN, LABEL_W, 17)
+                label.setFrameOrigin_(NSMakePoint(MARGIN, y + 4))
+                place(popup, CONTROL_X - 3, width, 25)
+                y += 30
+
+        popups([(self.harness_label, self.harness_popup, 160)])
+        hint(self.harness_hint, CONTROL_X, CONTROL_W)
         heading("Repositories")
         box_h = REPO_ROW * max(1, len(self.repos or ()))
         place(self.repo_box, MARGIN, inner, box_h)
@@ -344,18 +373,13 @@ class SettingsWindow:
         y += 34
         for name in ("allow", "block"):
             field(name)
-        heading("Cursor reviews")
+        heading("Reviews")
         field("budget")
-        def popups(rows):
-            nonlocal y
-            for label, popup, width in rows:
-                place(label, MARGIN, LABEL_W, 17)
-                label.setFrameOrigin_(NSMakePoint(MARGIN, y + 4))
-                place(popup, CONTROL_X - 3, width, 25)  # the pop-up's bezel is inset: line it up with the fields
-                y += 30
-
+        copilot = harness.selected(self.config) == "copilot"
         popups([(self.model_label, self.model_popup, MODEL_W)])
         hint(self.model_hint, CONTROL_X, CONTROL_W)
+        if copilot:
+            popups([self.copilot_controls[k] for k in ("copilot_effort", "copilot_context")])
         y += 12
         place(self.agents_label, MARGIN, LABEL_W, 17)
         self.agents_label.setFrameOrigin_(NSMakePoint(MARGIN, y + 1))
@@ -379,6 +403,8 @@ class SettingsWindow:
         heading("Explanations")
         popups([(self.explain_label, self.explain_popup, MODEL_W)])
         hint(self.explain_hint, CONTROL_X, CONTROL_W)
+        if copilot:
+            popups([self.copilot_controls[k] for k in ("explain_effort", "explain_context")])
         y += 10
 
         y += 10
@@ -428,7 +454,18 @@ class SettingsWindow:
 
     def _refresh(self):
         config, automation = self.config, self.config["automation"]
-        budget = config.get("monthly_budget_usd")
+        provider = harness.selected(config)
+        copilot = provider == "copilot"
+        budget = config.get(harness.BUDGET_KEYS[provider])
+        self.harness_popup.selectItemAtIndex_(list(harness.NAMES).index(provider))
+        self.harness_hint.setStringValue_(self.errors.get("harness") or self.errors.get("copilot_option") or "")
+        self.headings["Reviews"].setStringValue_(f"{harness.NAMES[provider]} reviews")
+        self.fields["budget"]["unit"].setStringValue_("AIC" if copilot else "USD")
+        for name, (label, popup, _) in self.copilot_controls.items():
+            label.setHidden_(not copilot)
+            popup.setHidden_(not copilot)
+            choices, default = harness.COPILOT_CHOICES[name]
+            popup.selectItemAtIndex_(choices.index(config.get(name, default)))
         values = {
             "poll": f'{config["poll_minutes"]:g}',
             "allow": ", ".join(config["allow"]),
@@ -440,7 +477,8 @@ class SettingsWindow:
             "poll": "Each check is one GitHub request per repo and 50 open PRs.",
             "allow": "GitHub logins, separated by commas. Empty: everyone's PRs.",
             "block": "Their PRs never show up in To review.",
-            "budget": [(f"{usage.money(self.month_spent)} used this month, as far as Cursor's usage events show", None)]
+            "budget": [(f"{harness.format_cost(provider, self.month_spent)} used this month"
+                        + ("" if copilot else ", as far as Cursor's usage events show"), None)]
                       + ([(" (", None), self.budget_share, (")", None)] if self.budget_share else [])
                       + [(". Once the budget is used up, no new review starts. Empty: no limit.", None)],
             "wait": "After the PR is marked ready, pushed to, or replied to in your threads.",
@@ -487,39 +525,42 @@ class SettingsWindow:
         self._layout()
 
     def _fill_models(self):
-        self._fill_model_popup(self.model_popup, "cursor_model")
+        provider = harness.selected(self.config)
+        review, explain = harness.MODEL_KEYS[provider]
+        self._fill_model_popup(self.model_popup, review)
+        options = (" For a model's effort or context window, put its id with the options in brackets, e.g. "
+                   'claude-opus-5[effort=high], as "cursor_model" in config.json.' if provider == "cursor" else "")
         self.model_hint.setStringValue_(self.model_status or
-            "Used by the reviews and re-checks that start from now on, for the orchestrator and its agents. Cursor "
-            "default: the model set in Cursor CLI. For a model's effort or context window, put its id with the "
-            "options in brackets, e.g. claude-opus-5[effort=high], as \"cursor_model\" in config.json."
-        )
-        self._fill_model_popup(self.explain_popup, "explain_model")
+            "Used for new reviews and re-checks, for the orchestrator and its agents. Default uses the CLI's model."
+            + options)
+        self._fill_model_popup(self.explain_popup, explain)
         self.explain_hint.setStringValue_(self.model_status or
-            "Explain, on a comment in the review window, runs Cursor with this model, within the monthly "
-            "budget, as reviews do, but without subagents. A different model from the reviews' gives a second "
-            "opinion."
-        )
+            "Explanations run with this model, within the monthly budget and without subagents. "
+            "A different model from the review gives a second opinion.")
 
     def _fill_model_popup(self, popup, name):
-        """The models Cursor offers, in the pop-up of config key name, with the one picked selected."""
+        """Fill this control with the current harness's models and select its saved choice."""
         default, models = self.models
         current = self.config.get(name)
-        entries = [(None, f"Cursor default ({default})" if default else "Cursor default"),
-                   ("auto", "Auto: Cursor picks")]
+        title = harness.NAMES[harness.selected(self.config)]
+        entries = [(None, f"{title} default ({default})" if default else f"{title} default"),
+                   ("auto", f"Auto: {title} picks")]
         if models or current not in (None, "auto"):
             entries.append(("-", None))
             entries += [(model, model) for model in models if model != "auto"]
         if current and current not in [value for value, _ in entries]:
             entries.append((current, f"{current} (configured)"))  # may include custom model options
-        if entries != self.model_entries.get(name):
-            self.model_entries[name] = entries
+        if entries != self.model_entries.get(popup):
+            self.model_entries[popup] = entries
             popup.removeAllItems()
             for value, title in entries:
                 if value == "-":
                     popup.menu().addItem_(NSMenuItem.separatorItem())
                 else:
                     popup.addItemWithTitle_(title)
-        popup.selectItemAtIndex_(next(i for i, (value, _) in enumerate(entries) if value == current))
+        index = next(i for i, (value, _) in enumerate(entries) if value == current)
+        if popup.indexOfSelectedItem() != index:
+            popup.selectItemAtIndex_(index)
 
     # actions
 
@@ -581,21 +622,37 @@ class SettingsWindow:
         self.actions.set_author_filter(AUTHOR_FILTERS[self.filter_popup.indexOfSelectedItem()][0])
         self._refresh()
 
+    def _pick_harness(self):
+        self.errors.pop("harness", None)
+        self.errors.pop("budget", None)
+        self.dirty.discard("budget")
+        provider = list(harness.NAMES)[self.harness_popup.indexOfSelectedItem()]
+        if error := self.actions.set_harness(provider):
+            self.errors["harness"] = error
+        self._refresh()
+
+    def _pick_copilot_option(self, name):
+        self.errors.pop("copilot_option", None)
+        index = self.copilot_controls[name][1].indexOfSelectedItem()
+        if error := self.actions.set_copilot_option(name, harness.COPILOT_CHOICES[name][0][index]):
+            self.errors["copilot_option"] = error
+        self._refresh()
+
     def _pick_explain_model(self):
-        self._pick_popup_model(self.explain_popup, "explain_model")
+        self._pick_popup_model(self.explain_popup, harness.MODEL_KEYS[harness.selected(self.config)][1])
 
     def _pick_color(self, name):
         rgb = self.agent_wells[name].color().colorUsingColorSpace_(NSColorSpace.sRGBColorSpace())
         self.actions.set_agent_color(name, (rgb.redComponent(), rgb.greenComponent(), rgb.blueComponent()))
 
     def _pick_model(self):
-        self._pick_popup_model(self.model_popup, "cursor_model")
+        self._pick_popup_model(self.model_popup, harness.MODEL_KEYS[harness.selected(self.config)][0])
 
     def _pick_popup_model(self, popup, name):
         index = popup.indexOfSelectedItem()
         if index < 0:
             return
-        model, title = self.model_entries[name][index]
+        model, title = self.model_entries[popup][index]
         if title is None:
             return  # the separator isn't a model
         self.actions.set_model(model, name)

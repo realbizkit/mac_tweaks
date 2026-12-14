@@ -64,8 +64,9 @@ def test_tickets_are_read_from_the_result(tmp_path):
         "ABC-2",
     ]}))
     result = cr.read_result(str(tmp_path))
-    assert result["tickets"] == [{"key": "SBEUJE-5121", "read": False, "skipped": False, "reason": "asked to sign in"},
-                                 {"key": "ABC-1", "read": True, "skipped": False, "reason": ""}]
+    assert result["tickets"] == [{"key": "SBEUJE-5121", "read": False, "skipped": False, "reason": "asked to sign in",
+                                  "via": None},
+                                 {"key": "ABC-1", "read": True, "skipped": False, "reason": "", "via": None}]
     assert [t["key"] for t in cr.unread_tickets(result)] == ["SBEUJE-5121"]
 
 

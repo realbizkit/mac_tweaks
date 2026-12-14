@@ -80,7 +80,8 @@ def test_cursor_runs_locked_down(tmp_path, launched, kind):
     permissions = cli_config["permissions"]
     assert permissions["allow"] == [f"Shell({c})" for c in cr.ALLOWED_SHELL] + (
         [f"Write({os.path.relpath(output, workdir)})"] if output else []) + [
-        "Mcp(atlassian:getJiraIssue)", "Mcp(atlassian:getAccessibleAtlassianResources)"]
+        "Mcp(atlassian:getJiraIssue)", "Mcp(atlassian:getAccessibleAtlassianResources)",
+        "Mcp(atlassian:listJiraIssueComments)"]
     for risky in ("git grep", "rg", "sort", "uniq"):  # -O / --pre run a program; sort -o / uniq write files
         assert risky not in cr.ALLOWED_SHELL
     assert set(cr.DENIED_TOOLS) <= set(permissions["deny"]) and "WebFetch(*)" in permissions["deny"]
@@ -326,7 +327,8 @@ def test_only_the_app_says_which_thread_a_comment_replies_in(tmp_path):
 def test_the_branch_name_is_in_the_context():
     pr = {"title": "Fix cart totals", "user": {"login": "ann"}, "html_url": "u", "body": "",
           "base": {"ref": "main"}, "head": {"ref": "feature/ABC-123-cart", "sha": "abc"}}
-    assert "head branch: feature/ABC-123-cart" in cr.pr_markdown("acme/web#1", pr, [])
+    assert "Head branch: feature/ABC-123-cart" in cr.pr_text_markdown(pr, [])
+    assert "feature/ABC-123-cart" not in cr.pr_markdown("acme/web#1", pr, [])  # the author's text isn't in pr.md
 
 
 def test_the_token_doesnt_follow_a_redirect(monkeypatch):

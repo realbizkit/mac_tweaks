@@ -33,9 +33,9 @@ def github(app, monkeypatch, notes):
     app.windows[key(1)] = Window()
     calls = {"head": "reviewed", "reviews": [], "alerts": []}
     monkeypatch.setattr(m.cursor_review, "head_sha", lambda k, token: calls["head"])
-    monkeypatch.setattr(m.cursor_review, "to_push", lambda k, comments, token, summary: (comments, 0, summary))
+    monkeypatch.setattr(m.cursor_review, "to_push", lambda k, comments, token, summary, session=None: (comments, 0, summary))
     monkeypatch.setattr(m.cursor_review, "push", lambda k, workdir, head, comments, token, summary=None,
-                        approve=False: calls["reviews"].append(("push", head, len(comments), approve)))
+                        approve=False, session=None: calls["reviews"].append(("push", head, len(comments), approve)))
     monkeypatch.setattr(m.cursor_review, "approve",
                         lambda k, head, token: calls["reviews"].append(("approve", head)))
     monkeypatch.setattr(m.rumps, "alert", lambda title, *a, **kw: calls["alerts"].append(title) or 1)

@@ -14,6 +14,7 @@ import subprocess
 import threading
 
 import cursor_review
+import copilot_review
 
 PROMPT_PATH = os.path.join(cursor_review.CURSOR_DIR, "explain-prompt.md")
 RECHECK_PART_RE = re.compile(r"\{\{#recheck\}\}\n(.*?)\{\{/recheck\}\}\n", re.DOTALL)  # of the prompt
@@ -43,9 +44,9 @@ def comment_markdown(comment, sources=None):
     return "\n".join(lines) + "\n\n" + comment["body"]
 
 
-def explain_prompt(key, comment, sources=None, rechecked=None):
+def explain_prompt(key, comment, sources=None, rechecked=None, *, prompt_path=None):
     """rechecked: what Cursor's re-check that kept this comment answered, {"concern" or None, "reason"}."""
-    with open(PROMPT_PATH, encoding="utf-8") as f:
+    with open(prompt_path or PROMPT_PATH, encoding="utf-8") as f:
         prompt = f.read()
     prompt = RECHECK_PART_RE.sub(lambda part: part.group(1) if rechecked else "", prompt)
     values = {"key": key, "comment": comment_markdown(comment, sources)}
@@ -139,7 +140,7 @@ def remove_unused_checkout(workdir):
 
 # --- Running Cursor ---------------------------------------------------------------
 
-def start(key, workdir, cid, chat, comment, model=None, sources=None, rechecked=None):
+def start(key, workdir, cid, chat, comment, model=None, sources=None, rechecked=None, *, provider="cursor", **options):
     """Start Cursor in the background; returns the Popen. Its answer goes to explain_dir()'s cursor.log.
     chat: its chat, from cursor_review.new_session(). model: None for Cursor's own setting. rechecked: see
     explain_prompt."""
@@ -147,20 +148,23 @@ def start(key, workdir, cid, chat, comment, model=None, sources=None, rechecked=
     if os.path.islink(os.path.dirname(files)):  # left by a run in the folder: removed, not deleted through
         os.remove(os.path.dirname(files))
     cursor_review.remove(files)  # an earlier explanation's: this one replaces it
-    return cursor_review.launch(explain_prompt(key, comment, sources, rechecked), workdir, files, chat,
-                                 None, model, agents=False)
+    runner = copilot_review if provider == "copilot" else cursor_review
+    path = copilot_review.EXPLAIN_PROMPT_PATH if provider == "copilot" else PROMPT_PATH
+    return runner.launch(explain_prompt(key, comment, sources, rechecked, prompt_path=path), workdir, files, chat,
+                         None, model, agents=False, **options)
 
 
-def read(workdir, cid):
+def read(workdir, cid, *, provider="cursor"):
     """The finished explanation: {"text", "verdict", "concern", "correction": see split_correction, "model": the
     model id that wrote it, or ""}; raises RuntimeError with why there's none."""
     files = explain_dir(workdir, cid)
     if not os.path.isdir(files):
         raise RuntimeError("The explanation is gone.")
-    found = cursor_review.final_message(files)
+    runner = copilot_review if provider == "copilot" else cursor_review
+    found = runner.final_message(files)
     if not found:
-        error, _ = cursor_review.why_no_result(files)
-        raise RuntimeError(f"Cursor stopped without an answer{': ' + error if error else '.'}")
+        error, _ = runner.why_no_result(files)
+        raise RuntimeError(f"{provider.title()} stopped without an answer{': ' + error if error else '.'}")
     text, model = found
     text, verdict = split_verdict(text)
     correction, text = split_correction(text)  # first: what it quotes isn't the explanation's concern

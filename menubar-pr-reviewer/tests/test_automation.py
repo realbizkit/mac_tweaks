@@ -123,8 +123,8 @@ def github(monkeypatch, app):
     cr = m.cursor_review
     monkeypatch.setattr(cr, "read_result", lambda workdir: {"summary": "Looks fine.", "comments": [
         {"id": 0, "severity": "SHOULD-FIX", "title": "t", "path": None, "line": None, "body": "b", "source": "code"}]})
-    monkeypatch.setattr(cr, "to_push", lambda k, comments, token, summary=None: (comments, 0, summary))
-    monkeypatch.setattr(cr, "push", lambda k, workdir, head, comments, token, summary=None:
+    monkeypatch.setattr(cr, "to_push", lambda k, comments, token, summary=None, session=None: (comments, 0, summary))
+    monkeypatch.setattr(cr, "push", lambda k, workdir, head, comments, token, summary=None, session=None:
                         calls["push"].append((k, len(comments), summary)))
     monkeypatch.setattr(cr, "approve", lambda k, head, token: calls["approve"].append((k, head)))
     monkeypatch.setattr(cr, "head_sha", lambda k, token: calls["head"])
@@ -174,7 +174,7 @@ def test_a_review_starts_in_its_own_chat_and_isnt_cut_off_by_the_budget(app, mon
     """A review cut off by the budget would leave nothing to show for what it cost: the budget only keeps one from
     starting."""
     started = []
-    monkeypatch.setattr(m.cursor_review, "prepare", lambda key, workdir, clones, token, admins: {"base": "main"})
+    monkeypatch.setattr(m.cursor_review, "prepare", lambda key, workdir, clones, token, admins, profile=None: {"base": "main"})
     monkeypatch.setattr(m.cursor_review, "start", lambda key, workdir, chat, base, **kw: started.append((chat, kw)))
     monkeypatch.setattr(app, "_review_started", lambda *a: None)
     monkeypatch.setattr(app, "_month_spent", lambda: 95)

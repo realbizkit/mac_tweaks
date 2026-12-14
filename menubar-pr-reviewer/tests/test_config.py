@@ -6,13 +6,6 @@ import pytest
 import pr_reviewer as m
 
 
-@pytest.fixture
-def config_path(tmp_path, monkeypatch):
-    path = tmp_path / "config.json"
-    monkeypatch.setattr(m, "CONFIG_PATH", str(path))
-    return path
-
-
 def test_defaults_for_missing_and_bad_values(config_path):
     config_path.write_text(json.dumps({"repos": [], "monthly_budget_usd": -5, "poll_minutes": "often",
                                        "automation": {"wait_minutes": True, "review": "yes", "approve": True}}))
@@ -32,18 +25,29 @@ def test_review_model(config_path):
         assert "cursor_model" not in m.load_config()  # Cursor's default
 
 
-def test_settings_from_the_copilot_days_are_dropped_or_carried_over(config_path):
+def test_settings_from_the_copilot_days_are_preserved_without_changing_the_default(config_path):
     config_path.write_text(json.dumps({
         "repos": [], "monthly_budget": 250, "copilot_max_ai_credits": 50, "copilot_model": "claude-sonnet-5.5",
         "copilot_effort": "max", "copilot_context": "default", "explain_effort": "low", "explain_context": "default",
+        "explain_model": "old-explainer",
         "copilot_agents_off": ["prr-simplicity"], "copilot_agent_colors": {"prr-code": "#112233"}}))
     config = m.load_config()
-    for gone in ("monthly_budget", "copilot_max_ai_credits", "copilot_model", "copilot_effort", "copilot_context",
-                 "explain_effort", "explain_context", "copilot_agents_off", "copilot_agent_colors"):
-        assert gone not in config  # AI credits and Copilot's model ids mean nothing to Cursor
-    assert "monthly_budget_usd" not in config and "cursor_model" not in config
+    assert m.harness.selected(config) == "cursor"
+    assert config["monthly_budget"] == 250 and config["copilot_max_ai_credits"] == 50
+    assert m.harness.setup(config, "copilot") == {
+        "harness": "copilot", "review": {"model": "claude-sonnet-5.5", "effort": "max", "context": "default"},
+        "explain": {"model": "old-explainer", "effort": "low", "context": "default"}}
+    assert "monthly_budget_usd" not in config and "cursor_model" not in config and "explain_model" not in config
     assert config["cursor_agents_off"] == ["prr-simplicity"]  # the checks and their colours carry over
     assert config["cursor_agent_colors"] == {"prr-code": "#112233"}
+
+
+def test_cli_selects_the_budget_and_stats_without_switching_settings(config_path, capsys):
+    config_path.write_text(json.dumps({"harness": "cursor", "monthly_budget_usd": 10}))
+    assert cli(capsys, "budget", "30", "--harness", "copilot") == "30.0 AIC a month, 0.0 AIC used"
+    assert cli(capsys, "budget") == "$10.00 a month, $0.00 used"
+    assert "0.0 AIC" in cli(capsys, "stats", "--harness", "copilot")
+    assert m.load_config()["harness"] == "cursor"
 
 
 def test_the_account_email_is_kept_only_when_it_is_one(config_path):

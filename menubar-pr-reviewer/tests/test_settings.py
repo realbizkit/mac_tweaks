@@ -106,7 +106,7 @@ def test_repo_admins(app):
 def test_reviews_get_the_repos_admins(app, monkeypatch):
     given = []
     monkeypatch.setattr(m.cursor_review, "prepare",
-                        lambda key, workdir, clones, token, admins: given.append(admins) or {"base": "main"})
+                        lambda key, workdir, clones, token, admins, profile=None: given.append(admins) or {"base": "main"})
     monkeypatch.setattr(m.cursor_review, "start", lambda *a, **kw: None)
     monkeypatch.setattr(app, "_review_started", lambda *a: None)
     load(app, make_pr(1))
@@ -117,7 +117,7 @@ def test_reviews_get_the_repos_admins(app, monkeypatch):
 
 def test_reviews_start_with_the_chosen_model_and_subagents(app, monkeypatch):
     started = []
-    monkeypatch.setattr(m.cursor_review, "prepare", lambda key, workdir, clones, token, admins: {"base": "main"})
+    monkeypatch.setattr(m.cursor_review, "prepare", lambda key, workdir, clones, token, admins, profile=None: {"base": "main"})
     monkeypatch.setattr(m.cursor_review, "start", lambda *a, **kw: started.append(kw) or None)
     monkeypatch.setattr(app, "_review_started", lambda *a: None)
     load(app, make_pr(1))
@@ -170,3 +170,49 @@ def test_both_model_dropdowns_recover_after_sign_in_and_save_separate_picks(app,
     settings._pick_model()
     assert "cursor_model" not in m.load_config()
     assert m.load_config()["explain_model"] == "composer-2.5"
+
+
+def test_model_dropdowns_switch_back_to_the_cached_harness_and_save_the_visible_choice(app, monkeypatch):
+    settings = m.settings_view.SettingsWindow(app)
+    app.settings_window = settings
+    monkeypatch.setattr(app, "_render", lambda: app._update_settings({}))
+    monkeypatch.setattr(m.cursor_review, "default_model", lambda: None)
+    monkeypatch.setattr(m.copilot_review, "default_model", lambda: None)
+    monkeypatch.setattr(app, "_fetch_models", lambda provider: app.models_loading.add(provider))
+    app.config.update(cursor_model="cursor-one", explain_model="cursor-two",
+                      copilot_model="copilot-two", copilot_explain_model="copilot-one")
+    app._got_models("cursor", ["cursor-one", "cursor-two"], None)
+
+    def pick(provider):
+        settings.harness_popup.selectItemWithTitle_(provider)
+        settings._pick_harness()
+
+    def assert_models(provider, models, review, explain):
+        for popup in (settings.model_popup, settings.explain_popup):
+            assert [title for title in popup.itemTitles() if title] == [
+                f"{provider} default", f"Auto: {provider} picks", *models]
+        assert settings.model_popup.titleOfSelectedItem() == review
+        assert settings.explain_popup.titleOfSelectedItem() == explain
+
+    assert_models("Cursor", ["cursor-one", "cursor-two"], "cursor-one", "cursor-two")
+    pick("Copilot")
+    assert "Loading models from Copilot CLI" in settings.model_hint.stringValue()
+    assert "cursor-one" not in settings.model_popup.itemTitles()
+    assert "cursor-two" not in settings.explain_popup.itemTitles()
+    app._got_models("copilot", ["copilot-one", "copilot-two"], None)
+    assert_models("Copilot", ["copilot-one", "copilot-two"], "copilot-two", "copilot-one")
+
+    pick("Cursor")
+    assert_models("Cursor", ["cursor-one", "cursor-two"], "cursor-one", "cursor-two")
+    pick("Copilot")
+    assert_models("Copilot", ["copilot-one", "copilot-two"], "copilot-two", "copilot-one")
+    app._got_models("cursor", ["cursor-late"], None)
+    assert_models("Copilot", ["copilot-one", "copilot-two"], "copilot-two", "copilot-one")
+
+    settings.model_popup.selectItemWithTitle_("copilot-one")
+    settings._pick_model()
+    settings.explain_popup.selectItemWithTitle_("copilot-two")
+    settings._pick_explain_model()
+    config = m.load_config()
+    assert (config["copilot_model"], config["copilot_explain_model"]) == ("copilot-one", "copilot-two")
+    assert (config["cursor_model"], config["explain_model"]) == ("cursor-one", "cursor-two")
